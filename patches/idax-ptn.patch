@@ -1,0 +1,36 @@
+diff --git a/include/ida/decompiler.hpp b/include/ida/decompiler.hpp
+--- a/include/ida/decompiler.hpp
++++ b/include/ida/decompiler.hpp
+@@ -1540,4 +1540,10 @@
+     [[nodiscard]] Result<std::vector<LocalVariable>> variables() const;
+
++    /// Local-variable indices in formal argument order (cfunc_t::argidx).
++    [[nodiscard]] Result<std::vector<int>> argument_indices() const;
++
++    /// Resolve a synthetic ctree address through the owning microcode.
++    [[nodiscard]] Result<Address> map_fictitious_address(Address ea) const;
++
+     /// Get a local variable by the stable index used by ExprVariable.
+     [[nodiscard]] Result<LocalVariable> variable(std::size_t variable_index) const;
+diff --git a/src/decompiler.cpp b/src/decompiler.cpp
+--- a/src/decompiler.cpp
++++ b/src/decompiler.cpp
+@@ -5126,4 +5126,18 @@
+ }
+
++Result<std::vector<int>> DecompiledFunction::argument_indices() const {
++    CHECK_IMPL();
++    const auto& indices = impl_->cfunc->argidx;
++    return std::vector<int>(indices.begin(), indices.end());
++}
++
++Result<Address> DecompiledFunction::map_fictitious_address(Address ea) const {
++    CHECK_IMPL();
++    const auto* mba = impl_->cfunc->mba;
++    if (mba == nullptr)
++        return std::unexpected(Error::unsupported("Microcode is not available"));
++    return static_cast<Address>(mba->map_fict_ea(ea));
++}
++
+ Result<LocalVariable> DecompiledFunction::variable(std::size_t variable_index) const {
+     CHECK_IMPL();

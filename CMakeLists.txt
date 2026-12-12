@@ -91,6 +91,22 @@ if(NOT EXISTS "${_idax_probe}")
         "idax is missing src/detail/hexrays_probe.hpp after the ABI patch")
 endif()
 
+# idax exposes local-variable storage order and raw expression EAs. PTN also
+# needs the decompiler's formal argument order and fictitious-EA mapping.
+file(READ "${idax_SOURCE_DIR}/include/ida/decompiler.hpp" _idax_decompiler_header)
+if(NOT _idax_decompiler_header MATCHES "argument_indices[(][)] const"
+   OR NOT _idax_decompiler_header MATCHES "map_fictitious_address[(]Address")
+    execute_process(
+        COMMAND git apply "${CMAKE_CURRENT_SOURCE_DIR}/patches/idax-ptn.patch"
+        WORKING_DIRECTORY "${idax_SOURCE_DIR}"
+        RESULT_VARIABLE _idax_ptn_result
+        ERROR_VARIABLE _idax_ptn_error
+    )
+    if(NOT _idax_ptn_result EQUAL 0)
+        message(FATAL_ERROR "Cannot apply patches/idax-ptn.patch to idax.\n${_idax_ptn_error}")
+    endif()
+endif()
+
 # MakeAvailable skips add_subdirectory once Populate has already run.
 add_subdirectory("${idax_SOURCE_DIR}" "${idax_BINARY_DIR}")
 

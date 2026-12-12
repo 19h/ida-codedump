@@ -329,7 +329,7 @@ This is the headline use case: one `.c` file with the function, its neighbourhoo
 1. Right-click → **Dump code/ → Dump assembly (.asm)…**.
 2. Same dialog and same neighbourhood as the code dump.
 
-> **Good to know** PTN attaches argument hints to instruction addresses in the caller, including its tail chunks. If the decompiler supplies a synthetic address or an address outside that function, the edge remains in the header without a `cs` field or an instruction hint. Referenced types appear as comments.
+> **Good to know** PTN attaches argument hints to instruction addresses in the caller, including its tail chunks. PTN asks the decompiler to resolve synthetic addresses. When it cannot identify an instruction in the caller, the edge remains in the header without a `cs` field or an instruction hint. Referenced types appear as comments.
 > ```asm
 > 401055: call  memcpy
 >                         ; @PTN E:L(len) {conf=high} -> A(memcpy,2)
@@ -479,7 +479,11 @@ PTN ("Provenance Tracking Notation") is the compact dataflow notation codedump e
 | `A:L(var):=R(callee)` | a return value flowed into a local |
 | `G: F(func) -> G(addr)` / `G: G(addr) -> F(func)` | a global write / read |
 
-Each per-function `D:` line scopes the following records. Two functions can assign the same value to identically named locals. Standalone PTN preserves both assignments. A `G:` line describes one read or write, even if the other direction never occurs in the dump. A read-modify-write such as `++g` produces both directions. Taking `&g` alone does not read the value. Storing through `*p` reads the pointer, while `*(T *)&g = v` writes the storage of `g`. A call to a function outside the selection uses its name or full address. After `--max-chars` drops function blocks, only retained functions can supply caller IDs or intermediate forwarding hops. Only known formal parameters receive `I:` records. Extra variadic arguments still have `E:` records.
+Each per-function `D:` line scopes the following records. Two functions can assign the same value to identically named locals. Standalone PTN preserves both assignments.
+
+A `G:` line describes one read or write, even if the other direction never occurs in the dump. A read-modify-write such as `++g` produces both directions. Taking `&g` alone does not read the value. Storing through `*p` reads the pointer, while `*(T *)&g = v` writes the storage of `g`.
+
+A call to a function outside the selection uses its name or full address. After `--max-chars` drops function blocks, only retained functions can supply caller IDs or intermediate forwarding hops. Only known formal parameters receive `I:` records. Parameter slots follow Hex-Rays’ `argidx` order, including when integer and floating-point parameters use different register banks. Extra variadic arguments still have `E:` records.
 
 Operations on an origin read from left to right. For example, `P(p)*:(char *)@[-0x3:?]*` dereferences `p`, casts the result to a character pointer, then reads three bytes before that pointer. Slice offsets are signed byte displacements. The analyzer scales typed pointer arithmetic by the element width. It only reinterprets an unsigned 32-bit subscript as negative when the decoded memory operand confirms that displacement.
 
@@ -487,12 +491,14 @@ Computed values preserve their inputs. For example, `1 << x` gives `D(shl,C(0x1)
 
 #### Checking PTN on a binary
 
-With a working `cdump`, Python 3 and a licensed decompiler, run the checks on raw binaries. The verifier works on temporary copies. It compares records across code, standalone PTN and assembly headers, matches each `cs` to an assembly hint in the same function, checks inbound edges against their callers, and checks simple integer assignments and copies against the pseudocode, including repeated assignments to the same local. Standard output lists the binary, function count, record count and matched inbound count as tab-separated fields.
+With a working `cdump`, Python 3 and a licensed decompiler, run the checks on raw binaries. The verifier works on temporary copies. It compares records across code, standalone PTN and assembly headers, matches each `cs` to an assembly hint in the same function, checks inbound edges against their callers and unambiguous parameter declarations, and checks simple integer assignments and copies against the pseudocode, including repeated assignments to the same local. Standard output lists the binary, function count, record count and matched inbound count as tab-separated fields.
 
 ```sh
 python3 tests/ptn/verify.py /path/to/binary
 cc -O0 tests/ptn/flows.c -o build/flows
 python3 tests/ptn/verify.py --flows build/flows
+cc -O0 -fno-builtin-modf tests/ptn/mixed.c -lm -o build/mixed
+python3 tests/ptn/verify.py build/mixed
 ```
 
 The `--flows` checks are specific to the supplied fixture. They check actual literals, loads, scalar arithmetic, indirect returns and global access directions independently of agreement between formats. A separate size-limited run checks that the seed remains and inbound records from omitted callers disappear.

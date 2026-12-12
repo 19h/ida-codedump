@@ -250,9 +250,9 @@ private:
 // Visitor class for ctree traversal
 class ProvCollector : public decomp::CtreeVisitor {
 public:
-    ProvCollector(const Variables &variables,
+    ProvCollector(const decomp::DecompiledFunction &function, const Variables &variables,
                   FunctionSummary &summary)
-        : variables_(variables), summary_(summary) {
+        : function_(function), variables_(variables), summary_(summary) {
         if (auto chunks = ida::function::chunks(summary.func_ea))
             chunks_ = std::move(*chunks);
     }
@@ -344,7 +344,11 @@ private:
     // a synthetic call inside another instruction. Preserve the ctree edge
     // without attaching it to an unrelated instruction.
     ida::Address instruction_site(ida::Address ea) const {
-        if (ea == ida::BadAddress || !ida::address::is_code(ea)) return ida::BadAddress;
+        if (ea == ida::BadAddress) return ea;
+        if (!ida::address::is_code(ea)) {
+            ea = function_.map_fictitious_address(ea).value_or(ida::BadAddress);
+            if (ea == ida::BadAddress || !ida::address::is_code(ea)) return ida::BadAddress;
+        }
         for (const auto &chunk : chunks_)
             if (chunk.start <= ea && ea < chunk.end) return ea;
         return ida::BadAddress;
@@ -401,6 +405,7 @@ private:
         }
     }
 
+    const decomp::DecompiledFunction &function_;
     std::vector<ida::function::Chunk> chunks_;
     std::vector<Frame> frames_;
     const std::vector<decomp::LocalVariable> &variables_;
@@ -423,16 +428,19 @@ bool CtreeAnalyzer::analyze_function(ida::Address func_ea, FunctionSummary &summ
         decompiled->variables();
     if (!variables) return false;
 
-    for (const auto &lv : *variables) {
-        if (lv.is_argument) {
-            summary.params.push_back(variable_name(lv));
-        } else {
-            summary.locals.push_back(variable_name(lv));
+    // Local variables are ordered by storage, which can interchange float
+    // and integer arguments. Only the formal argument list defines call slots.
+    if (auto indices = decompiled->argument_indices()) {
+        for (int idx : *indices) {
+            const bool valid = idx >= 0 && static_cast<size_t>(idx) < variables->size();
+            summary.params.push_back(valid ? variable_name((*variables)[idx]) : "");
         }
     }
+    for (const auto &lv : *variables)
+        if (!lv.is_argument) summary.locals.push_back(variable_name(lv));
 
     // Visit the ctree
-    ProvCollector collector(*variables, summary);
+    ProvCollector collector(*decompiled, *variables, summary);
     decomp::VisitOptions options;
     options.post_order = true;
     ida::Result<int> visited = decompiled->visit(collector, options);

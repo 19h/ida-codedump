@@ -59,6 +59,27 @@ def verify_sites(asm):
     require(not actual - expected, f"unexpected instruction hints: {(actual - expected).most_common(3)}")
 
 
+def simple_parameters(code):
+    # Only use declarations whose parameter names can be read unambiguously.
+    # In particular, a function returning a callback has nested parentheses.
+    parameters = {}
+    for block in code.split("// @PTN D:")[1:]:
+        name = block.splitlines()[0].partition(",")[2]
+        signature = re.search(r"^// offset: [^\n]+\n([^{]*?)\n\{", block, re.M)
+        if not signature or signature[1].count("(") != 1:
+            continue
+        args = re.search(r"\(([^()]*)\)\s*$", signature[1])
+        if not args:
+            continue
+        fields = [re.sub(r"@<[^>]*>", "", arg.strip()) for arg in args[1].split(",")]
+        if fields[-1] == "...":
+            fields.pop()
+        names = [re.search(r"[\s*]([a-zA-Z_]\w*)$", arg) for arg in fields]
+        if names and all(names):
+            parameters[name] = [match[1] for match in names]
+    return parameters
+
+
 def verify(code, standalone, asm):
     verify_sites(asm)
     verify_assignments(code)
@@ -75,7 +96,9 @@ def verify(code, standalone, asm):
     require(records == headers, "assembly records differ from code")
 
     functions = {}
+    parameters = simple_parameters(code)
     calls, incoming = Counter(), Counter()
+    expected_slots, actual_slots = Counter(), Counter()
     for record in records:
         require("A(F?," not in record and "cs=0xFFFFFFFFFFFFFFFF" not in record, record)
         if record.startswith("D:"):
@@ -83,12 +106,21 @@ def verify(code, standalone, asm):
             require(fid not in functions, "duplicate scope " + fid)
             functions[fid] = name
         elif record.startswith("I:"):
-            src, caller, meta = re.fullmatch(r"I:(.*) \{caller=(F\d+),(.*)\} -> P\(.*\)", record).groups()
+            src, caller, meta, param = re.fullmatch(
+                r"I:(.*) \{caller=(F\d+),(.*)\} -> P\((.*)\)", record).groups()
             incoming[caller, name, src, meta] += 1
+            if name in parameters:
+                actual_slots[caller, name, src, meta, param] += 1
         elif record.startswith("E:"):
-            src, meta, dest = re.fullmatch(r"E:(.*) \{(.*)\} -> A\((.*),\d+\)", record).groups()
+            src, meta, dest, slot = re.fullmatch(
+                r"E:(.*) \{(.*)\} -> A\((.*),(\d+)\)", record).groups()
             calls[fid, dest, src, meta] += 1
+            if dest in parameters and int(slot) < len(parameters[dest]):
+                expected_slots[fid, dest, src, meta, parameters[dest][int(slot)]] += 1
     require(not incoming - calls, f"unmatched incoming edges: {(incoming - calls).most_common(3)}")
+    if expected_slots != actual_slots:
+        raise AssertionError(f"wrong formal parameters: missing {(expected_slots - actual_slots).most_common(3)}, "
+                             f"unexpected {(actual_slots - expected_slots).most_common(3)}")
     return len(functions), len(records), sum(incoming.values())
 
 
