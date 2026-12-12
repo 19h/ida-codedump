@@ -99,6 +99,10 @@ std::string use_token(const std::set<DataUse> &uses) {
 
 } // namespace
 
+bool is_string_literal(ida::Address ea) {
+    return is_strlit(get_flags(ea));
+}
+
 void DataRefCollector::collect_from_function(ida::Address func_ea) {
     ida::Result<ida::function::Function> function = ida::function::at(func_ea);
     if (!function) return;
@@ -193,7 +197,7 @@ std::string DataRefCollector::emit(
         bool rendered_payload = false;
 
         // String literal: quoted, escaped, capped.
-        if (item_size > 0 && is_strlit(get_flags(ea))) {
+        if (item_size > 0 && is_string_literal(ea)) {
             auto str = ida::data::read_string(
                 ea,
                 static_cast<ida::AddressSize>(

@@ -9,6 +9,9 @@
 
 namespace codedump {
 
+// True only for string literal items defined in the database.
+bool is_string_literal(ida::Address ea);
+
 // How a dumped function uses a referenced data item, derived from the xref
 // classification IDA already computed (dr_O / dr_R / dr_W / dr_t / info).
 enum class DataUse : std::uint8_t {

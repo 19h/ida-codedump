@@ -329,7 +329,7 @@ This is the headline use case: one `.c` file with the function, its neighbourhoo
 1. Right-click → **Dump code/ → Dump assembly (.asm)…**.
 2. Same dialog and same neighbourhood as the code dump.
 
-> **Good to know** PTN attaches argument hints to instruction addresses in the caller, including its tail chunks. PTN asks the decompiler to resolve synthetic addresses. When it cannot identify an instruction in the caller, the edge remains in the header without a `cs` field or an instruction hint. Referenced types appear as comments.
+> **Good to know** PTN attaches argument hints to instructions in the caller, including its tail chunks. It resolves synthetic addresses through the decompiler and checks the instruction's references against the callee. A direct branch operand must agree with the callee. A call or jump through memory can reference the stored pointer. If the site cannot be confirmed, the edge remains in the header without a `cs` field or an instruction hint. Referenced types appear as comments.
 > ```asm
 > 401055: call  memcpy
 >                         ; @PTN E:L(len) {conf=high} -> A(memcpy,2)
@@ -483,6 +483,8 @@ Each per-function `D:` line scopes the following records. Two functions can assi
 
 A `G:` line describes one read or write, even if the other direction never occurs in the dump. A read-modify-write such as `++g` produces both directions. Taking `&g` alone does not read the value. Storing through `*p` reads the pointer, while `*(T *)&g = v` writes the storage of `g`.
 
+Passing a string or array by address can produce `G(message)&` even when the pseudocode omits `&`. PTN uses references to the exact object and, when those are unavailable, its string or array definition. Passing the address alone produces no global read. Calling an external function directly also produces no global read. Calling through a stored function pointer can read the pointer, including when a separate instruction loads it before the branch.
+
 A call to a function outside the selection uses its name or full address. After `--max-chars` drops function blocks, only retained functions can supply caller IDs or intermediate forwarding hops. Only known formal parameters receive `I:` records. Parameter slots follow Hex-Rays’ `argidx` order, including when integer and floating-point parameters use different register banks. Extra variadic arguments still have `E:` records.
 
 Operations on an origin read from left to right. For example, `P(p)*:(char *)@[-0x3:?]*` dereferences `p`, casts the result to a character pointer, then reads three bytes before that pointer. Slice offsets are signed byte displacements. The analyzer scales typed pointer arithmetic by the element width. It only reinterprets an unsigned 32-bit subscript as negative when the decoded memory operand confirms that displacement.
@@ -499,9 +501,13 @@ cc -O0 tests/ptn/flows.c -o build/flows
 python3 tests/ptn/verify.py --flows build/flows
 cc -O0 -fno-builtin-modf tests/ptn/mixed.c -lm -o build/mixed
 python3 tests/ptn/verify.py build/mixed
+cc -O0 -c tests/ptn/objects.c -o build/objects.o
+python3 tests/ptn/verify.py --objects build/objects.o
 ```
 
 The `--flows` checks are specific to the supplied fixture. They check actual literals, loads, scalar arithmetic, indirect returns and global access directions independently of agreement between formats. A separate size-limited run checks that the seed remains and inbound records from omitted callers disappear.
+
+The `--objects` checks use a relocatable Mach-O or ELF object with its symbols intact. They cover conditional string addresses, direct calls to unresolved symbols, indirect calls through global pointers, and reads of scalar, array and pointer storage.
 
 #### Reading a PTN trace
 

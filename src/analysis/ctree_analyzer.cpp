@@ -1,10 +1,13 @@
 #include "ctree_analyzer.h"
+#include "data_ref_collector.h"
 
 #include <ida/address.hpp>
 #include <ida/decompiler.hpp>
 #include <ida/function.hpp>
 #include <ida/instruction.hpp>
 #include <ida/name.hpp>
+#include <ida/type.hpp>
+#include <ida/xref.hpp>
 
 #include <bit>
 #include <cstdint>
@@ -47,6 +50,36 @@ CallTarget call_target(Expr call) {
     const auto ea = callee->object_address().value_or(ida::BadAddress);
     if (ea == ida::BadAddress) return {};
     return {ea, function_name_or_unknown(ea)};
+}
+
+// Match the exact operand target. An instruction can have unrelated code
+// and data references, and a call through a pointer can read that pointer.
+ida::xref::ReferenceType object_reference(ida::Address site, ida::Address target) {
+    using Type = ida::xref::ReferenceType;
+    if (site == ida::BadAddress || target == ida::BadAddress) return Type::Unknown;
+    auto refs = ida::xref::refs_from(site);
+    if (!refs) return Type::Unknown;
+    auto result = Type::Unknown;
+    for (const auto &ref : *refs) {
+        if (ref.to != target) continue;
+        if (ref.type == Type::Read || ref.type == Type::Write) return ref.type;
+        if (ref.type == Type::Offset || ida::xref::is_call(ref.type) || ida::xref::is_jump(ref.type))
+            result = ref.type;
+    }
+    return result;
+}
+
+bool implicit_address(Expr expr, ida::Address site, ida::Address target) {
+    // Array decay may appear as a pointer-typed cot_obj without a cot_ref.
+    if (!expr.pointed_type_byte_width()) return false;
+    const auto ref = object_reference(site, target);
+    if (ref != ida::xref::ReferenceType::Unknown)
+        return ref == ida::xref::ReferenceType::Offset;
+    // A conditional move can be the ctree EA even when each arm loaded
+    // its address earlier. Require a defined string or array in this case.
+    if (is_string_literal(target)) return true;
+    auto type = ida::type::retrieve(target);
+    return type && type->is_array();
 }
 
 const char *binary_operator(Op op) {
@@ -123,12 +156,16 @@ class ExpressionOrigins {
 public:
     explicit ExpressionOrigins(const Variables &variables) : variables_(variables) {}
 
-    Origin read(Expr expr, bool address = false, int depth = 0) {
+    Origin read(Expr expr, bool address = false, int depth = 0,
+                ida::Address parent_site = ida::BadAddress) {
         if (depth >= 48 || remaining_ == 0) return {};
         --remaining_;
         const auto op = expr.type();
+        // cot_obj often has no EA of its own. Only use the enclosing
+        // instruction as evidence if it references this exact object.
+        const auto site = expr.address() == ida::BadAddress ? parent_site : expr.address();
         auto child = [&](const ida::Result<Expr> &operand, bool as_address = false) {
-            return operand ? read(*operand, as_address, depth + 1) : Origin{};
+            return operand ? read(*operand, as_address, depth + 1, site) : Origin{};
         };
         switch (op) {
             case Op::ExprVariable: {
@@ -143,7 +180,10 @@ public:
                 auto name = ida::name::get(*ea).value_or("");
                 if (name.empty()) name = std::format("0x{:X}", *ea);
                 auto fn = ida::function::at(*ea);
-                return {fn && fn->start() == *ea ? BaseKind::Function : BaseKind::Global, name, "high"};
+                if (fn && fn->start() == *ea) return {BaseKind::Function, name, "high"};
+                Origin global{BaseKind::Global, name, "high"};
+                if (implicit_address(expr, site, *ea)) global.steps.push_back({OriginStep::AddressOf});
+                return global;
             }
             case Op::ExprNumber: {
                 auto n = expr.number_value();
@@ -183,6 +223,9 @@ public:
             case Op::ExprRef:
             case Op::ExprDeref: {
                 auto src = child(expr.left(), op == Op::ExprDeref);
+                if (op == Op::ExprRef && src.kind == BaseKind::Global && src.steps.size() == 1
+                    && src.steps.front().kind == OriginStep::AddressOf)
+                    return src;
                 src.steps.push_back({op == Op::ExprRef ? OriginStep::AddressOf : OriginStep::Dereference});
                 return src;
             }
@@ -257,10 +300,22 @@ public:
             chunks_ = std::move(*chunks);
     }
 
+    decomp::VisitAction visit_statement(decomp::StatementView stmt) override {
+        frames_.push_back({stmt.type(), {}, stmt.address()});
+        return decomp::VisitAction::Continue;
+    }
+
+    decomp::VisitAction leave_statement(decomp::StatementView) override {
+        frames_.pop_back();
+        return decomp::VisitAction::Continue;
+    }
+
     decomp::VisitAction visit_expression(Expr expr) override {
         const auto op = expr.type();
         auto access = frames_.empty() ? Access{} : child_access(frames_.back(), expr);
-        Frame frame{op, access, expr.address()};
+        auto site = expr.address();
+        if (site == ida::BadAddress && !frames_.empty()) site = frames_.back().site;
+        Frame frame{op, access, site};
         if (op == Op::ExprCall) {
             auto callee = expr.call_callee();
             frame.helper = callee && callee->type() == Op::ExprHelper;
@@ -268,7 +323,7 @@ public:
         } else if (is_assignment(op) || is_increment(op)) {
             process_assignment(expr);
         } else if (op == Op::ExprObject) {
-            process_global(expr, access);
+            process_global(expr, access, site);
         } else if (op == Op::ExprVariable && access.kind != Access::Read && !access.through_pointer) {
             auto var = ExpressionOrigins(variables_).read(expr);
             if (var.kind == BaseKind::Param)
@@ -285,7 +340,7 @@ public:
 
 private:
     struct Access {
-        enum Kind { Read, Write, Update, Address } kind = Read;
+        enum Kind { Read, Write, Update, Address, Callee } kind = Read;
         bool through_pointer = false;
         ida::Address site = ida::BadAddress;
     };
@@ -331,6 +386,8 @@ private:
                 access.through_pointer = false;
                 return access;
             case Op::ExprCall:
+                if (operand == 0 && child.type() == Op::ExprObject)
+                    return {Access::Callee, false, parent.site};
                 // The first argument of an lvalue helper such as HIDWORD(g)
                 // is the storage being modified. Operand 0 is the helper itself.
                 if (parent.helper && operand == 1) return access;
@@ -354,13 +411,35 @@ private:
         return ida::BadAddress;
     }
 
+    ida::Address call_site(ida::Address ea, ida::Address target) const {
+        const auto site = instruction_site(ea);
+        const auto ref = object_reference(site, target);
+        const bool indirect = ref == ida::xref::ReferenceType::Read
+            && (ida::instruction::is_call(site) || ida::instruction::is_jump(site));
+        if (!ida::xref::is_call(ref) && !ida::xref::is_jump(ref) && !indirect)
+            return ida::BadAddress;
+
+        // A duplicated call can carry the EA of a local branch to shared
+        // setup code. Analysis may even add an xref to the eventual callee.
+        // A direct branch operand must agree with the proposed destination.
+        auto insn = ida::instruction::decode(site);
+        if (!insn) return ida::BadAddress;
+        using Type = ida::instruction::OperandType;
+        for (const auto &operand : insn->operands()) {
+            if ((operand.type() == Type::NearAddress || operand.type() == Type::FarAddress)
+                && operand.target_address() != target)
+                return ida::BadAddress;
+        }
+        return site;
+    }
+
     void process_call(decomp::ExpressionView call_expr) {
         auto target = call_target(call_expr);
         if (target.ea == ida::BadAddress) return;
 
         ida::Result<std::size_t> arg_count = call_expr.call_argument_count();
-        if (!arg_count) return;
-        const auto site = instruction_site(call_expr.address());
+        if (!arg_count || *arg_count == 0) return;
+        const auto site = call_site(call_expr.address(), target.ea);
 
         for (size_t i = 0; i < *arg_count; i++) {
             ida::Result<decomp::ExpressionView> arg = call_expr.call_argument(i);
@@ -370,7 +449,7 @@ private:
             au.callee_ea = target.ea;
             au.callee_name = target.name;
             au.arg_idx = static_cast<int>(i);
-            au.origin = ExpressionOrigins(variables_).read(*arg);
+            au.origin = ExpressionOrigins(variables_).read(*arg, false, 0, call_expr.address());
             summary_.arg_uses.push_back(std::move(au));
         }
     }
@@ -388,9 +467,43 @@ private:
         summary_.aliases.push_back({dst.kind, dst.name, std::move(src)});
     }
 
-    void process_global(Expr expr, Access access) {
+    // A direct call to an external symbol is not a data read. For a call
+    // through a stored pointer the load can precede the branch. An ambiguous
+    // load still establishes a read, but cannot supply an instruction hint.
+    std::optional<ida::Address> callee_pointer_read(ida::Address ea, ida::Address call,
+                                                   ida::Address object) const {
+        using Type = ida::xref::ReferenceType;
+        const auto ref = object_reference(call, ea);
+        if (ida::xref::is_call(ref) || ida::xref::is_jump(ref)) return {};
+        if (ref == Type::Read) return instruction_site(call);
+        if (object_reference(object, ea) == Type::Read) return instruction_site(object);
+
+        std::optional<ida::Address> load;
+        if (auto reads = ida::xref::refs_to(ea, Type::Read)) {
+            for (const auto &read : *reads) {
+                const auto site = instruction_site(read.from);
+                if (site == ida::BadAddress) continue;
+                if (load && *load != site) return ida::BadAddress;
+                load = site;
+            }
+        }
+        return load;
+    }
+
+    void process_global(Expr expr, Access access, ida::Address enclosing_site) {
         auto ea = expr.object_address();
         if (!ea || *ea == ida::BadAddress || ida::function::at(*ea)) return;
+        if (access.kind == Access::Callee) {
+            auto load = callee_pointer_read(*ea, access.site, expr.address());
+            if (load)
+                summary_.global_accesses.push_back({*ea, ida::name::get(*ea).value_or(""), false, *load});
+            return;
+        }
+        if (implicit_address(expr, enclosing_site, *ea)) {
+            if (!access.through_pointer) return;
+            // A dereference uses the addressed object, just like *(&g).
+            access.through_pointer = false;
+        }
         if (access.through_pointer) access = {};
         if (access.kind == Access::Address) return;
 

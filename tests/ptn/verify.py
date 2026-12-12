@@ -40,11 +40,13 @@ def verify_sites(asm):
     # The hint repeats the edge under the instruction in place of its cs= field.
     # Shared tail chunks can appear under more than one caller, so key by scope.
     expected, actual = Counter(), Counter()
-    scope = address = None
+    entries = {name: int(ea, 16) for ea, name in re.findall(
+        r"^; // @PTN D:F\d+=(0x[0-9A-F]+),(.*)$", asm, re.M)}
+    scope = address = direct = None
     for line in asm.splitlines():
         if line.startswith("; // @PTN D:"):
             scope = line.partition("D:")[2].partition("=")[0]
-            address = None
+            address = direct = None
         elif line.startswith("; // @PTN E:"):
             record = line.partition("@PTN ")[2]
             site = re.search(r",cs=(0x[0-9A-F]+)\}", record)
@@ -53,8 +55,17 @@ def verify_sites(asm):
                 expected[scope, int(site[1], 16), hint] += 1
         elif line.lstrip().startswith("; @PTN E:"):
             actual[scope, address, line.partition("@PTN ")[2]] += 1
+            # A local jump to shared call setup can have an additional xref
+            # to the eventual callee. Check the printed branch operand too.
+            if direct:
+                target = re.search(r" -> A\((.*?),\d+\)", line)
+                if target and target[1] in entries:
+                    require(int(direct[1], 16) == entries[target[1]],
+                            f"{scope} at {address:#x} has {direct[0].strip()} but PTN names {target[1]}")
         elif match := re.match(r"^(?:0x)?([0-9a-fA-F]+):", line):
             address = int(match[1], 16)
+            direct = re.fullmatch(r"\s*(?:call|jmp|bl|b|blx)(?:\.w)?\s+(?:short\s+)?"
+                                  r"(?:loc|sub)_([0-9a-f]+)\s*", line[match.end():].split(";")[0], re.I)
     require(not expected - actual, f"missing instruction hints: {(expected - actual).most_common(3)}")
     require(not actual - expected, f"unexpected instruction hints: {(actual - expected).most_common(3)}")
 
@@ -158,6 +169,36 @@ def verify_flows(code):
     require(len(stores[0] & updates[0]) == 1, "sample must be the one shared destination")
 
 
+def verify_objects(code):
+    # Relocatable Mach-O and ELF may use a leading underscore for C names.
+    def function(name):
+        block = re.search(rf"^// @PTN D:F\d+=0x[0-9A-F]+,_?{name}\n(.*?)^// --- Function:",
+                          code, re.M | re.S)
+        require(block, f"missing {name}")
+        return block[1]
+
+    selection = function("select_message")
+    require("G:G(" not in selection, "conditional string addresses declared as reads")
+    require(not re.search(r"G\(_?(?:message|alternative)\)(?!&)", selection),
+            "conditional string origin is missing its address operator")
+    # Some object loaders leave these relocations as numeric addresses.
+    choices = set(re.findall(r"G\(_?(?:message|alternative)\)&|C\(0x[0-9A-F]+\)", selection))
+    require(len(choices) == 2, f"expected two distinct string addresses, found {choices}")
+    # Hex-Rays can duplicate the same call on two paths. The original C
+    # fixture has one physical call or tail jump after selecting the string.
+    sites = set(re.findall(r"cs=(0x[0-9A-F]+)\} -> A\(_?consume,0\)", selection))
+    require(len(sites) == 1, f"unexpected instruction sites for consume: {sites}")
+    message = function("pass_message")
+    require("G:G(" not in message, "passing a literal address is not a data read")
+    require(re.search(r"E:(G\(_?message\)&|C\(0x[0-9A-F]+\)) .* -> A\(_?consume,0\)", message),
+            "missing address of message")
+    require("G:G(" not in function("call_direct"), "direct symbol called as a global")
+    for func, obj in (("call_indirect", "handler"), ("read_scalar", "flags"),
+                      ("read_buffer", "scratch"), ("write_cursor", "cursor")):
+        require(re.search(rf"G:G\(_?{obj}\) -> F\(_?{func}\)", function(func)),
+                f"missing {obj} read in {func}")
+
+
 def verify_pruned(exe, binary, code):
     # Choose a non-recursive destination with a real caller, even without symbols.
     block = next((b for b in code.split("// @PTN D:")[1:] if "I:C(0xFEDCBA9876543210)" in b), None)
@@ -185,7 +226,9 @@ def dump(exe, binary, fmt, *options):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--cdump", type=Path, default=Path("build/cdump"))
-    parser.add_argument("--flows", action="store_true", help="also check the flows.c fixture")
+    fixture = parser.add_mutually_exclusive_group()
+    fixture.add_argument("--objects", action="store_true", help="also check the objects.c fixture")
+    fixture.add_argument("--flows", action="store_true", help="also check the flows.c fixture")
     parser.add_argument("binaries", type=Path, nargs="+")
     args = parser.parse_args()
     failures = 0
@@ -194,6 +237,8 @@ def main():
             print(f"Checking {binary}", file=sys.stderr)
             code, standalone, asm = (dump(args.cdump, binary, fmt) for fmt in ("code", "ptn", "asm"))
             functions, records, inbound = verify(code, standalone, asm)
+            if args.objects:
+                verify_objects(code)
             if args.flows:
                 verify_flows(code)
                 verify_pruned(args.cdump, binary, code)
