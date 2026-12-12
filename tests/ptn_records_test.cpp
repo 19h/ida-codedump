@@ -100,6 +100,9 @@ int main() {
     check(!hints.at(1).contains(ida::BadAddress), "no hint for missing call address");
     check(standalone.find("A:L(v1)") != standalone.rfind("A:L(v1)"), "independent local scopes");
     check(!emitter.emit_ptn({2}, 2).contains("caller=F1"), "no excluded caller in partial dump");
+    functions.at(2).modified_params.insert("arg");
+    check(!emitter.per_function_annotations(2).at(1).contains("A(F2,0) -> A(F3,0)"),
+          "a reassigned parameter must not forward its caller's value");
     first.func_name = "quote\"\\\n";
     auto json = emitter.emit_ptn_json({}, 0);
     check(json.contains("quote\\\"\\\\\\u000A"), "JSON string escaping");

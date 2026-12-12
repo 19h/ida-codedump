@@ -320,7 +320,7 @@ This is the headline use case: one `.c` file with the function, its neighbourhoo
 1. Right-click → **Dump code/ → Dump PTN (.ptn)…** for the dataflow facts on their own, or just read the inline `// @PTN` comments inside a `.c` dump.
 2. Use the legend at the top of any dump (and the [PTN reference](#the-ptn-notation) below) to decode the notation.
 
-> **Good to know** PTN forwards arguments across call boundaries up to **Callee Depth** levels, so a parameter passed through several wrapper functions is traced end to end. The confidence tag (`high`/`med`/`low`) drops honestly through lossy operations like a non-constant index or a conditional.
+> **Good to know** PTN traces direct parameter forwarding up to **Callee Depth** hops, counting the first call. It stops at a transformed parameter or one whose storage is written or taken by address anywhere in the function. Direct call records remain visible at depth zero.
 
 > **Tip** If you only want clean code with no dataflow noise, tick **Omit PTN annotations**.
 
@@ -479,7 +479,7 @@ PTN ("Provenance Tracking Notation") is the compact dataflow notation codedump e
 | `A:L(var):=R(callee)` | a return value flowed into a local |
 | `G: F(func) -> G(addr)` / `G: G(addr) -> F(func)` | a global write / read |
 
-Each per-function `D:` line scopes the following records. Two functions can assign the same value to identically named locals. Standalone PTN preserves both assignments. A `G:` line describes one read or write, even if the other direction never occurs in the dump. A call to a function outside the selection uses its name or full address. Only known formal parameters receive `I:` records. Extra variadic arguments still have `E:` records.
+Each per-function `D:` line scopes the following records. Two functions can assign the same value to identically named locals. Standalone PTN preserves both assignments. A `G:` line describes one read or write, even if the other direction never occurs in the dump. A read-modify-write such as `++g` produces both directions. Taking `&g` alone does not read the value. Storing through `*p` reads the pointer, while `*(T *)&g = v` writes the storage of `g`. A call to a function outside the selection uses its name or full address. Only known formal parameters receive `I:` records. Extra variadic arguments still have `E:` records.
 
 Operations on an origin read from left to right. For example, `P(p)*:(char *)@[-0x3:?]*` dereferences `p`, casts the result to a character pointer, then reads three bytes before that pointer. Slice offsets are signed byte displacements. The analyzer scales typed pointer arithmetic by the element width. It only reinterprets an unsigned 32-bit subscript as negative when the decoded memory operand confirms that displacement.
 
@@ -495,7 +495,7 @@ cc -O0 tests/ptn/flows.c -o build/flows
 python3 tests/ptn/verify.py --flows build/flows
 ```
 
-The `--flows` checks are specific to the supplied fixture. They check actual literals, loads, scalar arithmetic and indirect returns independently of agreement between formats.
+The `--flows` checks are specific to the supplied fixture. They check actual literals, loads, scalar arithmetic, indirect returns and global access directions independently of agreement between formats.
 
 #### Reading a PTN trace
 

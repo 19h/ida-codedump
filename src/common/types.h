@@ -184,6 +184,7 @@ struct FunctionSummary {
     std::string func_name;
     std::vector<std::string> params;
     std::vector<std::string> locals;
+    std::set<std::string> modified_params;  // Written or address taken in this body
     std::vector<ArgUse> arg_uses;
     std::vector<Alias> aliases;
     std::vector<GlobalAccess> global_accesses;

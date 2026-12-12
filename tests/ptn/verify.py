@@ -64,6 +64,20 @@ def verify_flows(code):
     require(any(arg.startswith("D(add,") and "C(0x25)" in arg for arg in args), "missing scalar add")
     require(not re.search(r":=R\(F\d+\)", code), "indirect return attributed to caller")
 
+    # The fixture has one function that only stores to two globals, reading a
+    # pointer to store through it, and one that updates three distinct globals.
+    # This works even when the PE linker strips every function name.
+    accesses = []
+    for block in code.split("// @PTN D:")[1:]:
+        writes = set(re.findall(r"^// @PTN G:F\(.*?\) -> G\((.*?)\)$", block, re.M))
+        reads = set(re.findall(r"^// @PTN G:G\((.*?)\) -> F\(", block, re.M))
+        accesses.append((writes, reads))
+    stores = [w for w, r in accesses if len(w) == 2 and len(r) == 1 and w.isdisjoint(r)]
+    updates = [w for w, r in accesses if len(w) == 3 and w <= r]
+    require(len(stores) == 1, "wrong direction for write_only globals")
+    require(len(updates) == 1, "missing read or write for an updated global")
+    require(len(stores[0] & updates[0]) == 1, "sample must be the one shared destination")
+
 
 def dump(exe, binary, fmt):
     with tempfile.TemporaryDirectory() as tmp:

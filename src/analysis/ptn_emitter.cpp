@@ -109,9 +109,11 @@ PTNEmitter::ForwardMap PTNEmitter::forwarding(const Selection &targets) const {
         const auto &fn = summaries_.at(ea);
         for (const auto &use : fn.arg_uses) {
             if (!valid_call(use) || use.origin.kind != BaseKind::Param || use.origin.name.empty()
-                || !use.origin.steps.empty() || use.origin.confidence == "low") continue;
+                || !use.origin.steps.empty() || use.origin.confidence != "high"
+                || fn.modified_params.contains(use.origin.name)) continue;
             auto param = std::find(fn.params.begin(), fn.params.end(), use.origin.name);
-            if (param == fn.params.end()) continue;
+            if (param == fn.params.end()
+                || std::find(param + 1, fn.params.end(), use.origin.name) != fn.params.end()) continue;
             result[{ea, static_cast<int>(param - fn.params.begin())}].push_back(&use);
         }
     }

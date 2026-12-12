@@ -6,8 +6,9 @@
 #include <ida/name.hpp>
 
 #include <bit>
-#include <format>
 #include <cstdint>
+#include <format>
+#include <utility>
 
 namespace codedump {
 
@@ -85,7 +86,7 @@ const char *binary_operator(Op op) {
 
 // Decode displacements independently of host int width. Keep an expression
 // instead of wrapping a byte offset that does not fit the signed PTN slice.
-std::optional<std::int64_t> displacement(Expr expr, Expr number, int stride) {
+std::optional<std::int64_t> displacement(Expr expr, Expr number, std::int64_t stride) {
     if (number.type() != Op::ExprNumber || stride <= 0) return {};
     auto raw = number.number_value();
     if (!raw) return {};
@@ -95,7 +96,9 @@ std::optional<std::int64_t> displacement(Expr expr, Expr number, int stride) {
     // that exact signed byte displacement. Never change a scalar literal.
     if (expr.type() == Op::ExprIndex && *raw > INT32_MAX && *raw <= UINT32_MAX
         && number.type_byte_width().value_or(0) == 4 && expr.address() != ida::BadAddress) {
-        const auto candidate = (n - (INT64_C(1) << 32)) * stride;
+        const auto signed_index = n - (INT64_C(1) << 32);
+        if (signed_index < INT64_MIN / stride) return {};
+        const auto candidate = signed_index * stride;
         if (auto insn = ida::instruction::decode(expr.address())) {
             for (const auto &operand : insn->operands()) {
                 // For o_displ the SDK uses op_t::addr, exposed as target_address().
@@ -188,7 +191,8 @@ public:
                 auto member = expr.member_name();
                 auto offset = expr.member_offset();
                 if (member && !member->empty()) src.steps.push_back({OriginStep::Member, 0, *member});
-                else if (offset) src.steps.push_back({OriginStep::Offset, *offset});
+                else if (offset && std::in_range<std::int64_t>(*offset))
+                    src.steps.push_back({OriginStep::Offset, static_cast<std::int64_t>(*offset)});
                 else return {};
                 return src;
             }
@@ -201,9 +205,9 @@ public:
                 if (op == Op::ExprAdd && x->type() == Op::ExprNumber) std::swap(x, y);
                 auto width = x->pointed_type_byte_width();
                 // p[n] yields the element type even for arrays (not pointers).
-                int stride = op == Op::ExprIndex ? expr.type_byte_width().value_or(0) : width.value_or(1);
-                if (op == Op::ExprIndex || width || address) {
-                    if (auto delta = displacement(expr, *y, stride)) {
+                auto stride = op == Op::ExprIndex ? expr.type_byte_width().value_or(0) : width.value_or(1);
+                if ((op == Op::ExprIndex || width || address) && std::in_range<std::int64_t>(stride)) {
+                    if (auto delta = displacement(expr, *y, static_cast<std::int64_t>(stride))) {
                         auto src = child(x, true);
                         if (*delta != 0) src.steps.push_back({OriginStep::Offset, *delta});
                         if (op == Op::ExprIndex) src.steps.push_back({OriginStep::Dereference});
@@ -248,24 +252,89 @@ public:
                   FunctionSummary &summary)
         : variables_(variables), summary_(summary) {}
 
-    decomp::VisitAction visit_expression(decomp::ExpressionView expr) override {
-        switch (expr.type()) {
-            case decomp::ItemType::ExprCall:
-                process_call(expr);
-                break;
-            case decomp::ItemType::ExprAssign:
-                process_assignment(expr);
-                break;
-            case decomp::ItemType::ExprObject:
-                process_global_read(expr);
-                break;
-            default:
-                break;
+    decomp::VisitAction visit_expression(Expr expr) override {
+        const auto op = expr.type();
+        auto access = frames_.empty() ? Access{} : child_access(frames_.back(), expr);
+        Frame frame{op, access, expr.address()};
+        if (op == Op::ExprCall) {
+            auto callee = expr.call_callee();
+            frame.helper = callee && callee->type() == Op::ExprHelper;
+            process_call(expr);
+        } else if (is_assignment(op) || is_increment(op)) {
+            process_assignment(expr);
+        } else if (op == Op::ExprObject) {
+            process_global(expr, access);
+        } else if (op == Op::ExprVariable && access.kind != Access::Read && !access.through_pointer) {
+            auto var = ExpressionOrigins(variables_).read(expr);
+            if (var.kind == BaseKind::Param)
+                summary_.modified_params.insert(var.name);
         }
+        frames_.push_back(frame);
+        return decomp::VisitAction::Continue;
+    }
+
+    decomp::VisitAction leave_expression(Expr) override {
+        frames_.pop_back();
         return decomp::VisitAction::Continue;
     }
 
 private:
+    struct Access {
+        enum Kind { Read, Write, Update, Address } kind = Read;
+        bool through_pointer = false;
+        ida::Address site = ida::BadAddress;
+    };
+    struct Frame {
+        Op op;
+        Access access;
+        ida::Address site;
+        int children = 0;
+        bool helper = false;
+    };
+
+    static bool is_assignment(Op op) {
+        return op >= Op::ExprAssign && op <= Op::ExprAssignModUnsigned;
+    }
+    static bool is_increment(Op op) {
+        return op >= Op::ExprPostInc && op <= Op::ExprPreDec;
+    }
+
+    // Only storage on the left receives a write. In *p = v the pointer
+    // itself is read. In *(T *)&g = v, the address-of cancels that indirection.
+    static Access child_access(Frame &parent, Expr child) {
+        const int operand = parent.children++;
+        auto access = parent.access;
+        if (is_assignment(parent.op) && operand == 0)
+            return {parent.op == Op::ExprAssign ? Access::Write : Access::Update, false, parent.site};
+        if (is_increment(parent.op))
+            return {Access::Update, false, parent.site};
+        switch (parent.op) {
+            case Op::ExprCast:
+            case Op::ExprMemberRef:
+                return access;
+            case Op::ExprIndex:
+                if (operand != 0) return {};
+                if (!child.pointed_type_byte_width()) return access;
+                [[fallthrough]];
+            case Op::ExprMemberPtr:
+            case Op::ExprDeref:
+                if (access.through_pointer) return {};
+                access.through_pointer = true;
+                return access;
+            case Op::ExprRef:
+                if (!access.through_pointer) return {Access::Address};
+                access.through_pointer = false;
+                return access;
+            case Op::ExprCall:
+                // The first argument of an lvalue helper such as HIDWORD(g)
+                // is the storage being modified. Operand 0 is the helper itself.
+                if (parent.helper && operand == 1) return access;
+                return {};
+            default:
+                return {};
+        }
+    }
+
     void process_call(decomp::ExpressionView call_expr) {
         auto target = call_target(call_expr);
         if (target.ea == ida::BadAddress) return;
@@ -286,50 +355,34 @@ private:
         }
     }
 
-    void process_assignment(decomp::ExpressionView asg_expr) {
-        ida::Result<decomp::ExpressionView> lhs = asg_expr.left();
-        ida::Result<decomp::ExpressionView> rhs = asg_expr.right();
-        if (!lhs || !rhs) return;
-
-        if (lhs->type() == Op::ExprVariable) {
-            auto dst = ExpressionOrigins(variables_).read(*lhs);
-            if (dst.kind == BaseKind::Unknown) return;
-            summary_.aliases.push_back({dst.kind, dst.name, ExpressionOrigins(variables_).read(*rhs)});
-        }
-
-        // Check if LHS is a global write
-        if (lhs->type() == decomp::ItemType::ExprObject) {
-            GlobalAccess ga;
-            ida::Result<ida::Address> object_address = lhs->object_address();
-            ga.global_ea = object_address ? static_cast<ida::Address>(*object_address) : ida::BadAddress;
-            ida::Result<std::string> name = ida::name::get(ga.global_ea);
-            ga.global_name = name ? *name : "";
-            ga.is_write = true;
-            ga.access_ea = static_cast<ida::Address>(asg_expr.address());
-            summary_.global_accesses.push_back(std::move(ga));
-        }
+    void process_assignment(Expr expr) {
+        auto lhs = expr.left();
+        if (!lhs || lhs->type() != Op::ExprVariable) return;
+        auto dst = ExpressionOrigins(variables_).read(*lhs);
+        if (dst.kind == BaseKind::Unknown) return;
+        auto src = ExpressionOrigins(variables_).read(expr);
+        // A post-increment expression yields the old value, but its assignment
+        // changes the local to the new value.
+        if (expr.type() == Op::ExprPostInc) src.name = "preinc";
+        if (expr.type() == Op::ExprPostDec) src.name = "predec";
+        summary_.aliases.push_back({dst.kind, dst.name, std::move(src)});
     }
 
-    void process_global_read(decomp::ExpressionView obj_expr) {
-        // Skip if this is the LHS of an assignment (handled in process_assignment)
-        if (obj_expr.is_assignment_lhs())
-            return;
+    void process_global(Expr expr, Access access) {
+        auto ea = expr.object_address();
+        if (!ea || *ea == ida::BadAddress || ida::function::at(*ea)) return;
+        if (access.through_pointer) access = {};
+        if (access.kind == Access::Address) return;
 
-        // Check if it's a global (not a function)
-        ida::Result<ida::Address> object_address = obj_expr.object_address();
-        if (!object_address) return;
-        if (ida::function::at(*object_address))
-            return;  // It's a function reference, not a global variable
-
-        GlobalAccess ga;
-        ga.global_ea = static_cast<ida::Address>(*object_address);
-        ida::Result<std::string> name = ida::name::get(*object_address);
-        ga.global_name = name ? *name : "";
-        ga.is_write = false;
-        ga.access_ea = static_cast<ida::Address>(obj_expr.address());
-        summary_.global_accesses.push_back(std::move(ga));
+        auto name = ida::name::get(*ea).value_or("");
+        const auto site = access.site == ida::BadAddress ? expr.address() : access.site;
+        if (access.kind != Access::Write)
+            summary_.global_accesses.push_back({*ea, name, false, expr.address() == ida::BadAddress ? site : expr.address()});
+        if (access.kind != Access::Read)
+            summary_.global_accesses.push_back({*ea, name, true, site});
     }
 
+    std::vector<Frame> frames_;
     const std::vector<decomp::LocalVariable> &variables_;
     FunctionSummary &summary_;
 };
@@ -361,7 +414,7 @@ bool CtreeAnalyzer::analyze_function(ida::Address func_ea, FunctionSummary &summ
     // Visit the ctree
     ProvCollector collector(*variables, summary);
     decomp::VisitOptions options;
-    options.track_parents = true;
+    options.post_order = true;
     ida::Result<int> visited = decompiled->visit(collector, options);
     if (!visited) return false;
 
