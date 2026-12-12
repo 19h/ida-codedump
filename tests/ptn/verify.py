@@ -14,7 +14,30 @@ def require(condition, message):
         raise AssertionError(message)
 
 
+def verify_assignments(code):
+    # Compare against a separately rendered source of truth. Limit this to
+    # unambiguous single-statement lines with Hex-Rays' default variable names.
+    # Preserve multiplicity: the same local may be assigned many times.
+    variable = r"(?:[av]\d+|result)"
+    statement = re.compile(
+        rf"^[ \t]*({variable}) = (?:({variable})|(0x[0-9a-fA-F]+|0|[1-9][0-9]*)(?:[uU]?[lL]{{1,2}}|[uU])?);"
+        r"[ \t]*(?://.*)?$", re.M)
+    alias = re.compile(
+        rf"^// @PTN A:[LP]\(({variable})\):=(?:[LP]\(({variable})\)|C\((0x[0-9A-F]+)\)) \{{conf=", re.M)
+
+    def pairs(pattern, text):
+        return Counter((dst, src or int(number, 0)) for dst, src, number in pattern.findall(text))
+
+    for block in code.split("// @PTN D:")[1:]:
+        annotations, _, body = block.partition("// --- Function: ")
+        body = body.partition("// --- End Function:")[0]
+        missing = pairs(statement, body) - pairs(alias, annotations)
+        if missing:
+            raise AssertionError(f"{block.splitlines()[0]} missing assignments: {missing.most_common(5)}")
+
+
 def verify(code, standalone, asm):
+    verify_assignments(code)
     records = re.findall(r"^// @PTN (\w:.*)$", code, re.M)
     require(records, "no PTN records")
     lines = standalone.splitlines()

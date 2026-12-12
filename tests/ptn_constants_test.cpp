@@ -1,8 +1,16 @@
+#include "analysis/ctree_analyzer.h"
 #include "analysis/ptn_emitter.h"
 
 #include <iostream>
 
 using namespace codedump;
+
+static_assert(literal_bits(0xFFFFFFFFFFFFFF81ULL, 1) == 0x81);
+static_assert(literal_bits(0xFFFFFFFFFFFFC000ULL, 2) == 0xC000);
+static_assert(literal_bits(0xFFFFFFFFFFFFFFA9ULL, 4) == 0xFFFFFFA9);
+static_assert(literal_bits(0xFEDCBA9876543210ULL, 8) == 0xFEDCBA9876543210ULL);
+static_assert(literal_bits(UINT64_MAX, 0) == UINT64_MAX);
+static_assert(literal_bits(0, 1) == 0);
 
 int main() {
     std::map<ida::Address, FunctionSummary> summaries;

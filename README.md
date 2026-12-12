@@ -460,7 +460,7 @@ PTN ("Provenance Tracking Notation") is the compact dataflow notation codedump e
 | `L(name)` | local variable |
 | `P(name)` | parameter |
 | `G(name\|addr)` | global |
-| `C(val)` | integer origin in hexadecimal, e.g. `C(0x2A)`. `C(0x0)` denotes zero. `C(?)` denotes a constant without a known integer value. |
+| `C(val)` | integer bits at the ctree expression width, e.g. `C(0xC000)` for a 16-bit value. `C(0x0)` denotes zero. `C(?)` denotes a constant without a known integer value. |
 | `R(func)` | a function's return value. `R(?)` means the target is unresolved. |
 | `A(callee,i)` | argument slot *i* of a call to *callee* |
 | `F(func)` | a function or its reference |
@@ -487,7 +487,7 @@ Computed values preserve their inputs. For example, `1 << x` gives `D(shl,C(0x1)
 
 #### Checking PTN on a binary
 
-With a working `cdump`, Python 3 and a licensed decompiler, run the checks on raw binaries. The verifier works on temporary copies. It compares records across code, standalone PTN and assembly headers, and checks inbound edges against their callers. Standard output lists the binary, function count, record count and matched inbound count as tab-separated fields.
+With a working `cdump`, Python 3 and a licensed decompiler, run the checks on raw binaries. The verifier works on temporary copies. It compares records across code, standalone PTN and assembly headers, checks inbound edges against their callers, and checks simple integer assignments and copies against the pseudocode, including repeated assignments to the same local. Standard output lists the binary, function count, record count and matched inbound count as tab-separated fields.
 
 ```sh
 python3 tests/ptn/verify.py /path/to/binary

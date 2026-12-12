@@ -147,7 +147,8 @@ public:
             case Op::ExprNumber: {
                 auto n = expr.number_value();
                 if (!n) return {BaseKind::Constant, "?", "low"};
-                return {BaseKind::Constant, std::format("0x{:X}", *n), "high"};
+                const auto bits = literal_bits(*n, expr.type_byte_width().value_or(0));
+                return {BaseKind::Constant, std::format("0x{:X}", bits), "high"};
             }
             case Op::ExprString: return {BaseKind::Constant, "(string)", "low"};
             case Op::ExprFloatNumber: return {BaseKind::Constant, "(float)", "low"};
