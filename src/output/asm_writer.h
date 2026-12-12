@@ -13,6 +13,9 @@ class AsmWriter {
 public:
     AsmWriter() = default;
 
+    // Include shared tails in each owning function's instruction scope.
+    static std::string disassemble(ida::Address ea, bool prefix_addresses);
+
     // Build the assembly dump text. File writer + clipboard path consume this.
     std::string render(
         const std::map<ida::Address, FunctionSummary> &summaries,

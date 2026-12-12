@@ -1,5 +1,6 @@
 #include "ctree_analyzer.h"
 
+#include <ida/address.hpp>
 #include <ida/decompiler.hpp>
 #include <ida/function.hpp>
 #include <ida/instruction.hpp>
@@ -251,7 +252,10 @@ class ProvCollector : public decomp::CtreeVisitor {
 public:
     ProvCollector(const Variables &variables,
                   FunctionSummary &summary)
-        : variables_(variables), summary_(summary) {}
+        : variables_(variables), summary_(summary) {
+        if (auto chunks = ida::function::chunks(summary.func_ea))
+            chunks_ = std::move(*chunks);
+    }
 
     decomp::VisitAction visit_expression(Expr expr) override {
         const auto op = expr.type();
@@ -336,18 +340,29 @@ private:
         }
     }
 
+    // Hex-Rays can give a duplicated expression a fictitious EA or place
+    // a synthetic call inside another instruction. Preserve the ctree edge
+    // without attaching it to an unrelated instruction.
+    ida::Address instruction_site(ida::Address ea) const {
+        if (ea == ida::BadAddress || !ida::address::is_code(ea)) return ida::BadAddress;
+        for (const auto &chunk : chunks_)
+            if (chunk.start <= ea && ea < chunk.end) return ea;
+        return ida::BadAddress;
+    }
+
     void process_call(decomp::ExpressionView call_expr) {
         auto target = call_target(call_expr);
         if (target.ea == ida::BadAddress) return;
 
         ida::Result<std::size_t> arg_count = call_expr.call_argument_count();
         if (!arg_count) return;
+        const auto site = instruction_site(call_expr.address());
 
         for (size_t i = 0; i < *arg_count; i++) {
             ida::Result<decomp::ExpressionView> arg = call_expr.call_argument(i);
             if (!arg) continue;
             ArgUse au;
-            au.call_ea = call_expr.address();
+            au.call_ea = site;
             au.callee_ea = target.ea;
             au.callee_name = target.name;
             au.arg_idx = static_cast<int>(i);
@@ -376,13 +391,17 @@ private:
         if (access.kind == Access::Address) return;
 
         auto name = ida::name::get(*ea).value_or("");
-        const auto site = access.site == ida::BadAddress ? expr.address() : access.site;
-        if (access.kind != Access::Write)
-            summary_.global_accesses.push_back({*ea, name, false, expr.address() == ida::BadAddress ? site : expr.address()});
-        if (access.kind != Access::Read)
-            summary_.global_accesses.push_back({*ea, name, true, site});
+        if (access.kind != Access::Write) {
+            const auto site = expr.address() == ida::BadAddress ? access.site : expr.address();
+            summary_.global_accesses.push_back({*ea, name, false, instruction_site(site)});
+        }
+        if (access.kind != Access::Read) {
+            const auto site = access.site == ida::BadAddress ? expr.address() : access.site;
+            summary_.global_accesses.push_back({*ea, name, true, instruction_site(site)});
+        }
     }
 
+    std::vector<ida::function::Chunk> chunks_;
     std::vector<Frame> frames_;
     const std::vector<decomp::LocalVariable> &variables_;
     FunctionSummary &summary_;

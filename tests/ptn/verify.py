@@ -36,7 +36,31 @@ def verify_assignments(code):
             raise AssertionError(f"{block.splitlines()[0]} missing assignments: {missing.most_common(5)}")
 
 
+def verify_sites(asm):
+    # The hint repeats the edge under the instruction in place of its cs= field.
+    # Shared tail chunks can appear under more than one caller, so key by scope.
+    expected, actual = Counter(), Counter()
+    scope = address = None
+    for line in asm.splitlines():
+        if line.startswith("; // @PTN D:"):
+            scope = line.partition("D:")[2].partition("=")[0]
+            address = None
+        elif line.startswith("; // @PTN E:"):
+            record = line.partition("@PTN ")[2]
+            site = re.search(r",cs=(0x[0-9A-F]+)\}", record)
+            if site:
+                hint = record[:site.start()] + record[site.end() - 1:]
+                expected[scope, int(site[1], 16), hint] += 1
+        elif line.lstrip().startswith("; @PTN E:"):
+            actual[scope, address, line.partition("@PTN ")[2]] += 1
+        elif match := re.match(r"^(?:0x)?([0-9a-fA-F]+):", line):
+            address = int(match[1], 16)
+    require(not expected - actual, f"missing instruction hints: {(expected - actual).most_common(3)}")
+    require(not actual - expected, f"unexpected instruction hints: {(actual - expected).most_common(3)}")
+
+
 def verify(code, standalone, asm):
+    verify_sites(asm)
     verify_assignments(code)
     records = re.findall(r"^// @PTN (\w:.*)$", code, re.M)
     require(records, "no PTN records")

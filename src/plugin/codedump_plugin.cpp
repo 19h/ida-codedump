@@ -8,7 +8,6 @@
 #include <ida/database.hpp>
 #include <ida/decompiler.hpp>
 #include <ida/function.hpp>
-#include <ida/instruction.hpp>
 #include <ida/plugin.hpp>
 #include <ida/path.hpp>
 #include <ida/ui.hpp>
@@ -289,20 +288,8 @@ static void dump_functions_impl(std::span<const ida::Address> start_funcs,
             ++decompile_fail;
         }
 
-        if (opts.output_asm) {
-            std::string asm_text;
-            ida::Address end = static_cast<ida::Address>(function->end());
-            for (ida::Address addr = static_cast<ida::Address>(function->start()); addr < end; ) {
-                ida::Result<std::string> line = ida::instruction::text(addr);
-                asm_text += std::format("{:x}: {}\n",
-                                        static_cast<unsigned long long>(addr),
-                                        line ? *line : "");
-                ida::Result<ida::Address> next = ida::address::next_head(addr, end);
-                if (!next) break;
-                addr = *next;
-            }
-            summary.disassembly = std::move(asm_text);
-        }
+        if (opts.output_asm)
+            summary.disassembly = AsmWriter::disassemble(ea, false);
     }
 
     std::vector<Edge> rendered_edges(edges.begin(), edges.end());

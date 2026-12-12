@@ -2,7 +2,10 @@
 
 #include "analysis/function_ranker.h"
 
+#include <ida/address.hpp>
 #include <ida/database.hpp>
+#include <ida/function.hpp>
+#include <ida/instruction.hpp>
 
 #include <cstdlib>
 #include <format>
@@ -33,6 +36,24 @@ void append_comment_block(std::ostream &out, const std::string &block) {
 }
 
 } // namespace
+
+std::string AsmWriter::disassemble(ida::Address ea, bool prefix_addresses) {
+    auto chunks = ida::function::chunks(ea);
+    if (!chunks) return {};
+    std::string text;
+    for (const auto &chunk : *chunks) {
+        if (chunk.is_tail) text += std::format("; Tail chunk at 0x{:X}\n", chunk.start);
+        for (auto addr = chunk.start; addr < chunk.end; ) {
+            auto line = ida::instruction::text(addr);
+            if (prefix_addresses) text += "0x";
+            text += std::format("{:x}: {}\n", addr, line ? *line : "");
+            auto next = ida::address::next_head(addr, chunk.end);
+            if (!next || *next <= addr) break;
+            addr = *next;
+        }
+    }
+    return text;
+}
 
 std::string AsmWriter::render(
     const std::map<ida::Address, FunctionSummary> &summaries,

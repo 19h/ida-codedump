@@ -329,10 +329,10 @@ This is the headline use case: one `.c` file with the function, its neighbourhoo
 1. Right-click → **Dump code/ → Dump assembly (.asm)…**.
 2. Same dialog and same neighbourhood as the code dump.
 
-> **Good to know** PTN argument hints are attached to the call site reported by the decompiler, and the referenced type declarations are included as comments, so the single `.asm` file stands on its own:
+> **Good to know** PTN attaches argument hints to instruction addresses in the caller, including its tail chunks. If the decompiler supplies a synthetic address or an address outside that function, the edge remains in the header without a `cs` field or an instruction hint. Referenced types appear as comments.
 > ```asm
 > 401055: call  memcpy
->                         ; @PTN E:L(len) -> A(memcpy,2)
+>                         ; @PTN E:L(len) {conf=high} -> A(memcpy,2)
 > ```
 
 ### Export a type or a whole type tree
@@ -487,7 +487,7 @@ Computed values preserve their inputs. For example, `1 << x` gives `D(shl,C(0x1)
 
 #### Checking PTN on a binary
 
-With a working `cdump`, Python 3 and a licensed decompiler, run the checks on raw binaries. The verifier works on temporary copies. It compares records across code, standalone PTN and assembly headers, checks inbound edges against their callers, and checks simple integer assignments and copies against the pseudocode, including repeated assignments to the same local. Standard output lists the binary, function count, record count and matched inbound count as tab-separated fields.
+With a working `cdump`, Python 3 and a licensed decompiler, run the checks on raw binaries. The verifier works on temporary copies. It compares records across code, standalone PTN and assembly headers, matches each `cs` to an assembly hint in the same function, checks inbound edges against their callers, and checks simple integer assignments and copies against the pseudocode, including repeated assignments to the same local. Standard output lists the binary, function count, record count and matched inbound count as tab-separated fields.
 
 ```sh
 python3 tests/ptn/verify.py /path/to/binary

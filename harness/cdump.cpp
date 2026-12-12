@@ -19,7 +19,6 @@
 #include <ida/decompiler.hpp>
 #include <ida/function.hpp>
 #include <ida/name.hpp>
-#include <ida/instruction.hpp>
 #include <ida/address.hpp>
 #include <ida/analysis.hpp>
 
@@ -742,21 +741,8 @@ int main(int argc, char** argv) {
                 if (auto c = d->pseudocode(); c) s.decompiled_code = *c;
                 if (needs_types) type_collector.collect_from_function(ea);
             }
-            if (cli.format == "asm") {
-                auto fn = ida::function::at(ea);
-                if (fn) {
-                    std::string as;
-                    for (ida::Address addr = fn->start(); addr < fn->end(); ) {
-                        auto line = ida::instruction::text(addr);
-                        as += std::format("0x{:x}: {}\n", (unsigned long long)addr,
-                                          line ? *line : "");
-                        auto nxt = ida::address::next_head(addr, fn->end());
-                        if (!nxt) break;
-                        addr = *nxt;
-                    }
-                    s.disassembly = std::move(as);
-                }
-            }
+            if (cli.format == "asm")
+                s.disassembly = codedump::AsmWriter::disassemble(ea, true);
         }
     }
 
