@@ -562,7 +562,7 @@ static void apply_output_type(std::string_view output_type, DumpOptions &opts) {
 static constexpr std::string_view kTextDumpFormFields =
     "<#Depth of callers to traverse#Caller Depth:D:5:5::>\n"
     "<#Depth of callees/references to traverse#Callee Depth:D:5:5::>\n"
-    "<#Maximum characters for output file (0=unlimited)#Max Characters:D:10:10::>\n"
+    "<#Code only. Target bytes, keeping root functions (0=unlimited)#Max Characters:D:10:10::>\n"
     "<#Output file path#Output File:f:1:40::>\n"
     "\n"
     "<##Reference types##Direct Calls:C>"
@@ -1079,7 +1079,7 @@ static void do_export_metadata(ida::Address func_ea) {
         "Export Metadata\n"
         "\n"
         "<#How deep to walk callees from the root function."
-        " 1 = root only, 5 = root + 4 layers of callees."
+        " 0 = root only, 5 = root + 5 layers of direct callees."
         "#Callee Depth:D:6:10::>\n"
         "<#Where to write the .cdumpmeta file."
         "#Output File:f:1:64::>\n"

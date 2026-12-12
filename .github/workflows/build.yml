@@ -79,10 +79,12 @@ jobs:
       - name: Set ccache env (Unix)
         if: runner.os != 'Windows'
         run: |
-          echo "CCACHE_DIR=$HOME/.ccache"               >> "$GITHUB_ENV"
-          echo "CCACHE_BASEDIR=${{ github.workspace }}" >> "$GITHUB_ENV"
-          echo "CCACHE_COMPRESS=true"                   >> "$GITHUB_ENV"
-          echo "CCACHE_MAXSIZE=1G"                      >> "$GITHUB_ENV"
+          {
+            echo "CCACHE_DIR=$HOME/.ccache"
+            echo "CCACHE_BASEDIR=${{ github.workspace }}"
+            echo "CCACHE_COMPRESS=true"
+            echo "CCACHE_MAXSIZE=1G"
+          } >> "$GITHUB_ENV"
 
       - name: Set ccache env (Windows)
         if: runner.os == 'Windows'
@@ -144,9 +146,11 @@ jobs:
             find build -name 'cdump*' -type f 2>/dev/null || true
             exit 1
           fi
-          echo "plugin_file=$PLUGIN_FILE" >> "$GITHUB_OUTPUT"
-          echo "extension=$EXT"           >> "$GITHUB_OUTPUT"
-          echo "cli_file=$CLI_FILE"       >> "$GITHUB_OUTPUT"
+          {
+            echo "plugin_file=$PLUGIN_FILE"
+            echo "extension=$EXT"
+            echo "cli_file=$CLI_FILE"
+          } >> "$GITHUB_OUTPUT"
           echo "Found plugin: $PLUGIN_FILE"
           echo "Found CLI: $CLI_FILE"
 
@@ -229,7 +233,10 @@ jobs:
         run: |
           mkdir -p release
           find artifacts -type f -exec cp {} release/ \;
-          ls -la release/
+          cd release
+          sha256sum cdump_* codedump_* > SHA256SUMS
+          test "$(wc -l < SHA256SUMS)" -eq 8
+          sha256sum --check SHA256SUMS
 
       - name: Create GitHub release
         uses: softprops/action-gh-release@v2

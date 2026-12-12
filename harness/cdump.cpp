@@ -106,22 +106,23 @@ static void print_usage(const char* prog) {
 R"(cdump - idalib Code Dumper (headless)
 
 Usage:
-  )" << prog << R"( [options] <input.idb|binary>
+  )" << prog << R"( [options] <database|binary>
 
 Options:
   -f, --functions <spec>   Functions to start from (names or 0xADDR). Comma/pipe or
-                           repeat -f. If omitted: dump *all* functions.
-  -o, --out <file>         Output file (default: <input>.c next to input/idb).
-                           Use "-" for stdout.
+                           repeat -f. Without -f, select all functions and skip
+                           graph traversal. DOT edges need -f and a positive depth.
+  -o, --out <file>         Default: <input stem>.c, .asm, .dot or .ptn beside
+                           the input. Use "-" for stdout.
   --format <code|asm|dot|ptn>
                            Output kind (default: code). code/asm include types.
-  --caller-depth <n>       Callers to walk (default 0).
-  --callee-depth <n>       Callees/refs to walk (default 0). With -f this pulls a
-                           neighbourhood; without -f it is ignored (we take all).
-  --max-chars <n>          Truncate output by dropping smallest non-roots (0=unlimited).
+  --caller-depth <n>       Caller levels to walk with -f (default 0).
+  --callee-depth <n>       Callee/reference levels to walk with -f (default 0).
+  --max-chars <n>          Code only: target bytes (0=unlimited). Drop smallest
+                           non-roots first. Roots and shared text can exceed it.
 
-  --ptn                    Enable PTN provenance (default: off for CLI).
-  --no-ptn                 Force omit PTN (default).
+  --ptn                    Add inline PTN to code/asm (default: off).
+  --no-ptn                 Omit inline PTN. Does not affect --format ptn.
 
   --offsets, --size-comments
                            Annotate struct members with // off=N size=M and sizeof.
@@ -141,7 +142,7 @@ Options:
   --referenced-data        Emit a REF-DATA block (code/asm dumps): a one-line
                            catalog of every data item referenced by the dumped
                            code (strings quoted, pointer targets resolved,
-                           zero memory called out in one token), plus PTN
+                           zero memory called out in one token), plus data
                            records "D: F(func) -> D(item) [uses]" inside each
                            function block, where uses encode the ref kind
                            (r/w/off/str/info).
@@ -183,11 +184,11 @@ Examples:
   )" << prog << R"( mybin.i64
   )" << prog << R"( -f 0x140001000,main -o out.c mybin.i64
   )" << prog << R"( -f sub_foo --callee-depth 2 --ptn --regs --offsets --trim-types mybin
-  )" << prog << R"( --format dot -o callgraph.dot mybin.i64
+  )" << prog << R"( -f main --callee-depth 2 --format dot -o callgraph.dot mybin.i64
   )" << prog << R"( -f main --callee-depth 5 -o big.c --no-ptn mybin
 
-The tool never pulls "all types" from the Local Types window; types come only from
-decompiling the walked functions (exactly the used ones).
+Code and assembly include type dependencies collected during decompilation,
+before empty functions and over-budget blocks are removed.
 )";
 }
 
