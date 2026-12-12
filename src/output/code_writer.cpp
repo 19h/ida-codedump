@@ -53,6 +53,7 @@ std::string CodeWriter::build_header(
         ss << "#PTN v1\n";
         ss << "// @PTN LEGEND\n";
         ss << "// Nodes: L(name)=local; P(name)=param; G(name|addr)=global; C(val)=constant; R(func)=return val.\n";
+        ss << "// D(op,inputs...)=computed origin; F(func)=function; U()=unknown.\n";
         ss << "// Slices: @[off:len] or .field_name; '&' = address-of; '*' = deref.\n";
         ss << "// A: alias/assignment => A: dst := src\n";
         ss << "// I: inbound (caller->param) => I: origin -> P(name)\n";

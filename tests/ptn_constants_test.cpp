@@ -18,8 +18,9 @@ int main() {
         Alias alias{};
         alias.lhs_kind = BaseKind::Local;
         alias.lhs_name = "v25";
-        alias.rhs_kind = BaseKind::Constant;
-        alias.rhs_name = literal;
+        alias.rhs.kind = BaseKind::Constant;
+        alias.rhs.name = literal;
+        alias.rhs.confidence = "med";
         caller.aliases.push_back(alias);
     }
 
@@ -27,8 +28,8 @@ int main() {
     arg.call_ea = 0x1010;
     arg.callee_ea = callee.func_ea;
     arg.arg_idx = 0;
-    arg.origin_kind = BaseKind::Constant;
-    arg.origin_name = arg.origin_id = "0xFEDCBA9876543210";
+    arg.origin.kind = BaseKind::Constant;
+    arg.origin.name = "0xFEDCBA9876543210";
     caller.arg_uses.push_back(arg);
 
     PTNEmitter emitter(summaries);

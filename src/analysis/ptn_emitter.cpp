@@ -12,44 +12,48 @@ std::string hex(ida::Address value) {
     return std::format("0x{:X}", value);
 }
 
-std::string slice(std::int64_t offset, const std::string &member) {
-    if (!member.empty()) return "." + member;
-    if (offset == 0) return "";
-    // Negate in unsigned arithmetic so the most negative displacement is valid.
-    const auto magnitude = offset < 0 ? 0 - std::uint64_t(offset) : std::uint64_t(offset);
-    return std::format("@[{}{}:?]", offset < 0 ? "-" : "", hex(magnitude));
-}
-
-std::string origin(BaseKind kind, const std::string &name, std::int64_t offset,
-                   const std::string &member, const std::string &mode, const std::string &cast) {
+std::string origin(const Origin &value) {
     std::string node;
-    switch (kind) {
+    switch (value.kind) {
         case BaseKind::Local:
         case BaseKind::Param:
         case BaseKind::Global:
+        case BaseKind::Function:
         case BaseKind::Return:
-            node = std::format("{}({})", base_kind_char(kind), name.empty() ? "?" : name);
+            node = std::format("{}({})", base_kind_char(value.kind), value.name.empty() ? "?" : value.name);
             break;
         case BaseKind::Constant:
-            node = name.starts_with("0x") ? "C(" + name + ")" : "C(?)";
+            node = value.name.starts_with("0x") ? "C(" + value.name + ")" : "C(?)";
+            break;
+        case BaseKind::Derived:
+            node = "D(" + value.name;
+            for (const auto &input : value.inputs) node += "," + origin(input);
+            node += ")";
             break;
         default:
-            return "U()";
+            node = "U()";
     }
-    node += slice(offset, member) + mode;
-    if (!cast.empty()) node += ":(" + cast + ")";
+    for (const auto &step : value.steps) {
+        switch (step.kind) {
+            case OriginStep::Offset: {
+                // Negate in unsigned arithmetic, including INT64_MIN.
+                const auto n = static_cast<std::uint64_t>(step.offset);
+                node += std::format("@[{}{}:?]", step.offset < 0 ? "-" : "", hex(step.offset < 0 ? 0 - n : n));
+                break;
+            }
+            case OriginStep::Member: node += "." + step.text; break;
+            case OriginStep::AddressOf: node += "&"; break;
+            case OriginStep::Dereference: node += "*"; break;
+            case OriginStep::Cast: node += ":(" + step.text + ")"; break;
+        }
+    }
     return node;
-}
-
-std::string argument_origin(const ArgUse &use) {
-    const auto &name = use.origin_name.empty() ? use.origin_id : use.origin_name;
-    return origin(use.origin_kind, name, use.offset, use.member_name, use.mode, use.cast_txt);
 }
 
 std::string metadata(const ArgUse &use, bool hint, const std::string &caller = {}) {
     std::string text = " {";
     if (!caller.empty()) text += "caller=" + caller + ",";
-    text += "conf=" + use.confidence;
+    text += "conf=" + use.origin.confidence;
     if (!hint && use.call_ea != ida::BadAddress) text += ",cs=" + hex(use.call_ea);
     return text + "}";
 }
@@ -104,10 +108,9 @@ PTNEmitter::ForwardMap PTNEmitter::forwarding(const Selection &targets) const {
     for (auto ea : targets) {
         const auto &fn = summaries_.at(ea);
         for (const auto &use : fn.arg_uses) {
-            if (!valid_call(use) || use.origin_kind != BaseKind::Param || use.origin_name.empty()
-                || use.offset || !use.mode.empty() || !use.member_name.empty()
-                || !use.cast_txt.empty() || use.confidence == "low") continue;
-            auto param = std::find(fn.params.begin(), fn.params.end(), use.origin_name);
+            if (!valid_call(use) || use.origin.kind != BaseKind::Param || use.origin.name.empty()
+                || !use.origin.steps.empty() || use.origin.confidence == "low") continue;
+            auto param = std::find(fn.params.begin(), fn.params.end(), use.origin.name);
             if (param == fn.params.end()) continue;
             result[{ea, static_cast<int>(param - fn.params.begin())}].push_back(&use);
         }
@@ -161,26 +164,25 @@ void PTNEmitter::records(const Selection &targets, int depth, bool hints, const 
         if (!hints) {
             emit(ea, ida::BadAddress, "D:" + fid(ea) + "=" + hex(ea) + "," + fn.func_name);
             for (const auto &alias : fn.aliases) {
-                auto src = origin(alias.rhs_kind, alias.rhs_name, alias.offset, alias.member_name,
-                                  alias.mode, alias.cast_txt);
+                auto src = origin(alias.rhs);
                 emit(ea, ida::BadAddress, std::format("A:{}({}):={} {{conf={}}}",
-                     base_kind_char(alias.lhs_kind), alias.lhs_name, src, alias.confidence));
+                     base_kind_char(alias.lhs_kind), alias.lhs_name, src, alias.rhs.confidence));
             }
             for (size_t i = 0; i < fn.params.size(); ++i) {
                 auto it = inbound.find({ea, static_cast<int>(i)});
                 if (it == inbound.end()) continue;
                 auto param = fn.params[i].empty() ? fid(ea) + "," + std::to_string(i) : fn.params[i];
                 for (const auto &[caller, use] : it->second) {
-                    emit(ea, ida::BadAddress, "I:" + argument_origin(*use) + metadata(*use, false, fid(caller))
+                    emit(ea, ida::BadAddress, "I:" + origin(use->origin) + metadata(*use, false, fid(caller))
                          + " -> P(" + param + ")");
                 }
             }
         }
         for (const auto &use : fn.arg_uses) {
             if (!valid_call(use) || (hints && use.call_ea == ida::BadAddress)) continue;
-            auto src = argument_origin(use) + metadata(use, hints);
+            auto src = origin(use.origin) + metadata(use, hints);
             emit(ea, use.call_ea, "E:" + src + " -> " + argument(callee(use), use.arg_idx));
-            if (use.origin_kind == BaseKind::Local || use.origin_kind == BaseKind::Param)
+            if (use.origin.kind == BaseKind::Local || use.origin.kind == BaseKind::Param)
                 emit_chains(use, depth, forward, src, emit, ea);
         }
         for (const auto &ga : fn.global_accesses) {
@@ -264,8 +266,9 @@ std::string PTNEmitter::emit_ptn_json(const Selection &start_eas, int /*callee_d
             ss << "{\"func\": {\"fid\": \"" << fid(ea) << "\"}, "
                << "\"dst\": {\"kind\": \"" << base_kind_char(alias.lhs_kind)
                << "\", \"name\": " << json_string(alias.lhs_name) << "}, "
-               << "\"src\": {\"kind\": \"" << base_kind_char(alias.rhs_kind)
-               << "\", \"name\": " << json_string(alias.rhs_name) << "}}";
+               << "\"src\": {\"kind\": \"" << base_kind_char(alias.rhs.kind)
+               << "\", \"name\": " << json_string(alias.rhs.name)
+               << ", \"origin\": " << json_string(origin(alias.rhs)) << "}}";
         }
     }
     ss << "],\n  \"calls\": [";
@@ -277,7 +280,8 @@ std::string PTNEmitter::emit_ptn_json(const Selection &start_eas, int /*callee_d
             ss << "{\"caller\": {\"fid\": \"" << fid(ea) << "\"}, \"callee\": {";
             if (targets.contains(use.callee_ea)) ss << "\"fid\": \"" << fid(use.callee_ea) << "\"";
             else ss << "\"ea\": \"" << hex(use.callee_ea) << "\", \"name\": " << json_string(callee(use));
-            ss << "}, \"arg_index\": " << use.arg_idx << "}";
+            ss << "}, \"arg_index\": " << use.arg_idx
+               << ", \"origin\": " << json_string(origin(use.origin)) << "}";
         }
     }
     ss << "],\n  \"globals\": [";

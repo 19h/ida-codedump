@@ -111,6 +111,7 @@ enum class BaseKind {
     Global,     // G: global variable
     Constant,   // C: constant value
     Return,     // R: return value
+    Function,   // F: function reference
     Derived,    // D: derived from multiple sources
     Unknown
 };
@@ -122,42 +123,41 @@ inline char base_kind_char(BaseKind bk) {
         case BaseKind::Global:   return 'G';
         case BaseKind::Constant: return 'C';
         case BaseKind::Return:   return 'R';
+        case BaseKind::Function: return 'F';
         case BaseKind::Derived:  return 'D';
         default:                 return '?';
     }
 }
 
-// Argument usage at a callsite
-struct ArgUse {
-    ida::Address call_ea = ida::BadAddress;           // Address of the call instruction
-    ida::Address callee_ea = ida::BadAddress;         // Address of the called function
-    int arg_idx;            // Argument index (0-based)
-    BaseKind origin_kind;   // What kind of value is passed
-    std::string origin_id;  // Variable name or global address
-    std::string origin_name;// Human-readable name
-    int offset = 0;         // Offset into the variable
-    int length = 0;         // Size in bytes
-    std::string cast_txt;   // Cast expression if any
-    std::string mode;       // Access mode (e.g., "&" for address-of)
-    std::string member_name;// Struct field name if applicable
-    std::string callee_name;// Resolved callee function name
-    std::string confidence = "med"; // Confidence: "low", "med", "high"
+// Keep the operations in ctree order. A cast, offset or load can occur
+// more than once, and moving any one of them across another changes the value.
+struct OriginStep {
+    enum Kind { Offset, Member, AddressOf, Dereference, Cast } kind;
+    std::int64_t offset = 0;
+    std::string text{};
 };
 
-// Alias tracking (local/parameter assignment)
+struct Origin {
+    BaseKind kind = BaseKind::Unknown;
+    std::string name;  // Symbol, integer literal or operator for a derived node
+    std::string confidence = "low";
+    std::vector<Origin> inputs{};
+    std::vector<OriginStep> steps{};
+};
+
+// Argument usage at a callsite
+struct ArgUse {
+    ida::Address call_ea = ida::BadAddress;
+    ida::Address callee_ea = ida::BadAddress;
+    int arg_idx = 0;
+    Origin origin;
+    std::string callee_name;
+};
+
 struct Alias {
-    BaseKind lhs_kind;      // Kind of left-hand side (Local or Param)
-    int lhs_id = -1;        // Variable index for LHS
-    std::string lhs_name;   // Left-hand side variable name
-    BaseKind rhs_kind;      // Kind of right-hand side
-    int rhs_id = -1;        // Variable index for RHS (if local/param)
-    std::string rhs_name;   // Human-readable name
-    int offset = 0;         // Offset
-    int length = 0;         // Size
-    std::string cast_txt;   // Cast applied to the RHS
-    std::string mode;       // Access mode: "&", "*", ""
-    std::string member_name;// Struct field name if applicable
-    std::string confidence = "med"; // Confidence: "low", "med", "high"
+    BaseKind lhs_kind = BaseKind::Local;
+    std::string lhs_name;
+    Origin rhs;
 };
 
 // Global variable access
@@ -172,9 +172,9 @@ struct GlobalAccess {
 struct AliasChain {
     std::string ultimate_origin;              // Final origin variable/global name
     BaseKind origin_kind = BaseKind::Unknown; // Kind of the ultimate origin
-    int accumulated_offset = 0;               // Total offset accumulated
+    std::int64_t accumulated_offset = 0;               // Total offset accumulated
     std::vector<std::string> intermediate_vars; // Variables traversed
-    std::vector<int> offset_deltas;           // Offset at each step
+    std::vector<std::int64_t> offset_deltas;           // Offset at each step
     std::string confidence = "med";           // Overall confidence
 };
 

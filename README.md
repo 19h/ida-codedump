@@ -53,6 +53,7 @@ A `.c` dump of a single function with default settings reads like this (abridged
 #PTN v1
 // @PTN LEGEND
 // Nodes: L(name)=local; P(name)=param; G(name|addr)=global; C(val)=constant; R(func)=return val.
+// D(op,inputs...)=computed origin; F(func)=function; U()=unknown.
 // Slices: @[off:len] or .field_name; '&' = address-of; '*' = deref.
 // A: alias/assignment => A: dst := src
 // I: inbound (caller->param) => I: origin -> P(name)
@@ -462,7 +463,9 @@ PTN ("Provenance Tracking Notation") is the compact dataflow notation codedump e
 | `C(val)` | integer origin in hexadecimal, e.g. `C(0x2A)`. `C(0x0)` denotes zero. `C(?)` denotes a constant without a known integer value. |
 | `R(func)` | a function's return value. `R(?)` means the target is unresolved. |
 | `A(callee,i)` | argument slot *i* of a call to *callee* |
-| `F(func)` | a function as a whole |
+| `F(func)` | a function or its reference |
+| `D(op,inputs...)` | computed origin with operands in ctree order. `D(select,test,yes,no)` retains both alternatives. `D(index,base,index)` uses element indices. |
+| `U()` | unknown origin or a subtree beyond the expression budget |
 | `@[off:len]` / `.field` | a slice or struct member of the node |
 | `&` / `*` | address-of / dereference applied to the node |
 | `:(type)` | a cast that was applied |
@@ -477,6 +480,22 @@ PTN ("Provenance Tracking Notation") is the compact dataflow notation codedump e
 | `G: F(func) -> G(addr)` / `G: G(addr) -> F(func)` | a global write / read |
 
 Each per-function `D:` line scopes the following records. Two functions can assign the same value to identically named locals. Standalone PTN preserves both assignments. A `G:` line describes one read or write, even if the other direction never occurs in the dump. A call to a function outside the selection uses its name or full address. Only known formal parameters receive `I:` records. Extra variadic arguments still have `E:` records.
+
+Operations on an origin read from left to right. For example, `P(p)*:(char *)@[-0x3:?]*` dereferences `p`, casts the result to a character pointer, then reads three bytes before that pointer. Slice offsets are signed byte displacements. The analyzer scales typed pointer arithmetic by the element width. It only reinterprets an unsigned 32-bit subscript as negative when the decoded memory operand confirms that displacement.
+
+Computed values preserve their inputs. For example, `1 << x` gives `D(shl,C(0x1),P(x))` when `x` is a parameter. Scalar additions use `D(add,...)`. Decompiler helpers such as `HIBYTE` also use `D`. The `D:` record prefix still introduces a function dictionary. A computed origin has low confidence as a single-source alias. Each record visits up to 128 expression nodes with a maximum depth of 48.
+
+#### Checking PTN on a binary
+
+With a working `cdump`, Python 3 and a licensed decompiler, run the checks on raw binaries. The verifier works on temporary copies. It compares records across code, standalone PTN and assembly headers, and checks inbound edges against their callers. Standard output lists the binary, function count, record count and matched inbound count as tab-separated fields.
+
+```sh
+python3 tests/ptn/verify.py /path/to/binary
+cc -O0 tests/ptn/flows.c -o build/flows
+python3 tests/ptn/verify.py --flows build/flows
+```
+
+The `--flows` checks are specific to the supplied fixture. They check actual literals, loads, scalar arithmetic and indirect returns independently of agreement between formats.
 
 #### Reading a PTN trace
 

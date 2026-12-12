@@ -2,9 +2,12 @@
 
 #include <ida/decompiler.hpp>
 #include <ida/function.hpp>
+#include <ida/instruction.hpp>
 #include <ida/name.hpp>
 
+#include <bit>
 #include <format>
+#include <cstdint>
 
 namespace codedump {
 
@@ -20,15 +23,230 @@ std::string function_name_or_unknown(ida::Address ea) {
     return ea == ida::BadAddress ? "?" : std::format("0x{:X}", ea);
 }
 
+using Op = decomp::ItemType;
+using Expr = decomp::ExpressionView;
+using Variables = std::vector<decomp::LocalVariable>;
+
+std::string variable_name(const decomp::LocalVariable &var) {
+    return var.name.empty() ? std::format("#{}", var.index) : var.name;
+}
+
+struct CallTarget {
+    ida::Address ea = ida::BadAddress;
+    std::string name;
+};
+
+CallTarget call_target(Expr call) {
+    auto callee = call.call_callee();
+    if (!callee) return {};
+    if (callee->type() == Op::ExprHelper)
+        return {ida::BadAddress, callee->helper_name().value_or("")};
+    if (callee->type() != Op::ExprObject) return {};
+    const auto ea = callee->object_address().value_or(ida::BadAddress);
+    if (ea == ida::BadAddress) return {};
+    return {ea, function_name_or_unknown(ea)};
+}
+
+const char *binary_operator(Op op) {
+    switch (op) {
+        case Op::ExprAdd: case Op::ExprAssignAdd: return "add";
+        case Op::ExprSub: case Op::ExprAssignSub: return "sub";
+        case Op::ExprMul: case Op::ExprAssignMul: return "mul";
+        case Op::ExprDivSigned: case Op::ExprAssignDivSigned: return "sdiv";
+        case Op::ExprDivUnsigned: case Op::ExprAssignDivUnsigned: return "udiv";
+        case Op::ExprModSigned: case Op::ExprAssignModSigned: return "smod";
+        case Op::ExprModUnsigned: case Op::ExprAssignModUnsigned: return "umod";
+        case Op::ExprShiftLeft: case Op::ExprAssignShiftLeft: return "shl";
+        case Op::ExprShiftRightSigned: case Op::ExprAssignShiftRightSigned: return "ashr";
+        case Op::ExprShiftRightUnsigned: case Op::ExprAssignShiftRightUnsigned: return "lshr";
+        case Op::ExprBitOr: case Op::ExprAssignBitOr: return "or";
+        case Op::ExprBitAnd: case Op::ExprAssignBitAnd: return "and";
+        case Op::ExprXor: case Op::ExprAssignXor: return "xor";
+        case Op::ExprFloatAdd: return "fadd";
+        case Op::ExprFloatSub: return "fsub";
+        case Op::ExprFloatMul: return "fmul";
+        case Op::ExprFloatDiv: return "fdiv";
+        case Op::ExprLogicalAnd: return "land";
+        case Op::ExprLogicalOr: return "lor";
+        case Op::ExprEqual: return "eq";
+        case Op::ExprNotEqual: return "ne";
+        case Op::ExprSignedGE: return "sge";
+        case Op::ExprSignedLE: return "sle";
+        case Op::ExprSignedGT: return "sgt";
+        case Op::ExprSignedLT: return "slt";
+        case Op::ExprUnsignedGE: return "uge";
+        case Op::ExprUnsignedLE: return "ule";
+        case Op::ExprUnsignedGT: return "ugt";
+        case Op::ExprUnsignedLT: return "ult";
+        case Op::ExprIndex: return "index";
+        default: return nullptr;
+    }
+}
+
+// Decode displacements independently of host int width. Keep an expression
+// instead of wrapping a byte offset that does not fit the signed PTN slice.
+std::optional<std::int64_t> displacement(Expr expr, Expr number, int stride) {
+    if (number.type() != Op::ExprNumber || stride <= 0) return {};
+    auto raw = number.number_value();
+    if (!raw) return {};
+    auto n = std::bit_cast<std::int64_t>(*raw);
+    // Hex-Rays can print a negative subscript as an unsigned 32-bit
+    // literal. Only reinterpret it if the actual memory operand confirms
+    // that exact signed byte displacement. Never change a scalar literal.
+    if (expr.type() == Op::ExprIndex && *raw > INT32_MAX && *raw <= UINT32_MAX
+        && number.type_byte_width().value_or(0) == 4 && expr.address() != ida::BadAddress) {
+        const auto candidate = (n - (INT64_C(1) << 32)) * stride;
+        if (auto insn = ida::instruction::decode(expr.address())) {
+            for (const auto &operand : insn->operands()) {
+                // For o_displ the SDK uses op_t::addr, exposed as target_address().
+                if (operand.type() == ida::instruction::OperandType::MemoryDisplacement
+                    && operand.target_address() == static_cast<ida::Address>(candidate))
+                    return candidate;
+            }
+        }
+    }
+    if (expr.type() == Op::ExprSub) {
+        if (n == INT64_MIN) return {};
+        n = -n;
+    }
+    if (n > INT64_MAX / stride || n < INT64_MIN / stride) return {};
+    return n * stride;
+}
+
+// Bound each record independently, including unusually deep generated ctrees.
+// Unknown subtrees stay visible as U(), never as a literal zero.
+class ExpressionOrigins {
+public:
+    explicit ExpressionOrigins(const Variables &variables) : variables_(variables) {}
+
+    Origin read(Expr expr, bool address = false, int depth = 0) {
+        if (depth >= 48 || remaining_ == 0) return {};
+        --remaining_;
+        const auto op = expr.type();
+        auto child = [&](const ida::Result<Expr> &operand, bool as_address = false) {
+            return operand ? read(*operand, as_address, depth + 1) : Origin{};
+        };
+        switch (op) {
+            case Op::ExprVariable: {
+                const auto idx = expr.variable_index();
+                if (!idx || *idx < 0 || static_cast<size_t>(*idx) >= variables_.size()) return {};
+                const auto &var = variables_[*idx];
+                return {var.is_argument ? BaseKind::Param : BaseKind::Local, variable_name(var), "high"};
+            }
+            case Op::ExprObject: {
+                auto ea = expr.object_address();
+                if (!ea || *ea == ida::BadAddress) return {};
+                auto name = ida::name::get(*ea).value_or("");
+                if (name.empty()) name = std::format("0x{:X}", *ea);
+                auto fn = ida::function::at(*ea);
+                return {fn && fn->start() == *ea ? BaseKind::Function : BaseKind::Global, name, "high"};
+            }
+            case Op::ExprNumber: {
+                auto n = expr.number_value();
+                if (!n) return {BaseKind::Constant, "?", "low"};
+                return {BaseKind::Constant, std::format("0x{:X}", *n), "high"};
+            }
+            case Op::ExprString: return {BaseKind::Constant, "(string)", "low"};
+            case Op::ExprFloatNumber: return {BaseKind::Constant, "(float)", "low"};
+            case Op::ExprSizeof: return {BaseKind::Constant, "sizeof()", "low"};
+            case Op::ExprCall: {
+                auto target = call_target(expr);
+                if (target.ea == ida::BadAddress && !target.name.empty()) {
+                    // HIBYTE, __PAIR64__, rotations etc. are ctree helpers,
+                    // not calls returning data from another function.
+                    Origin helper{BaseKind::Derived, target.name, "low"};
+                    auto count = expr.call_argument_count().value_or(0);
+                    for (size_t i = 0; i < count; ++i) {
+                        helper.inputs.push_back(child(expr.call_argument(i)));
+                        if (remaining_ == 0) {
+                            if (i + 1 < count) helper.inputs.emplace_back();
+                            break;
+                        }
+                    }
+                    return helper;
+                }
+                return {BaseKind::Return, target.name, target.name.empty() ? "low" : "high"};
+            }
+            case Op::ExprAssign:
+            case Op::ExprComma:
+                return child(expr.right(), address);
+            case Op::ExprCast: {
+                auto src = child(expr.left(), address || expr.pointed_type_byte_width().has_value());
+                src.steps.push_back({OriginStep::Cast, 0, expr.type_declaration().value_or("?")});
+                return src;
+            }
+            case Op::ExprRef:
+            case Op::ExprDeref: {
+                auto src = child(expr.left(), op == Op::ExprDeref);
+                src.steps.push_back({op == Op::ExprRef ? OriginStep::AddressOf : OriginStep::Dereference});
+                return src;
+            }
+            case Op::ExprMemberRef:
+            case Op::ExprMemberPtr: {
+                auto src = child(expr.left(), op == Op::ExprMemberPtr);
+                if (op == Op::ExprMemberPtr) src.steps.push_back({OriginStep::Dereference});
+                auto member = expr.member_name();
+                auto offset = expr.member_offset();
+                if (member && !member->empty()) src.steps.push_back({OriginStep::Member, 0, *member});
+                else if (offset) src.steps.push_back({OriginStep::Offset, *offset});
+                else return {};
+                return src;
+            }
+            case Op::ExprAdd:
+            case Op::ExprSub:
+            case Op::ExprIndex: {
+                auto x = expr.left();
+                auto y = expr.right();
+                if (!x || !y) return {};
+                if (op == Op::ExprAdd && x->type() == Op::ExprNumber) std::swap(x, y);
+                auto width = x->pointed_type_byte_width();
+                // p[n] yields the element type even for arrays (not pointers).
+                int stride = op == Op::ExprIndex ? expr.type_byte_width().value_or(0) : width.value_or(1);
+                if (op == Op::ExprIndex || width || address) {
+                    if (auto delta = displacement(expr, *y, stride)) {
+                        auto src = child(x, true);
+                        if (*delta != 0) src.steps.push_back({OriginStep::Offset, *delta});
+                        if (op == Op::ExprIndex) src.steps.push_back({OriginStep::Dereference});
+                        return src;
+                    }
+                }
+                break;
+            }
+            case Op::ExprTernary:
+                return derived("select", {child(expr.left()), child(expr.right()), child(expr.third())});
+            case Op::ExprNeg: return derived("neg", {child(expr.left())});
+            case Op::ExprFloatNeg: return derived("fneg", {child(expr.left())});
+            case Op::ExprLogicalNot: return derived("lnot", {child(expr.left())});
+            case Op::ExprBitNot: return derived("not", {child(expr.left())});
+            case Op::ExprPreInc: return derived("preinc", {child(expr.left())});
+            case Op::ExprPreDec: return derived("predec", {child(expr.left())});
+            case Op::ExprPostInc: return derived("postinc", {child(expr.left())});
+            case Op::ExprPostDec: return derived("postdec", {child(expr.left())});
+            default: break;
+        }
+        if (auto name = binary_operator(op))
+            return derived(name, {child(expr.left()), child(expr.right())});
+        return {};
+    }
+
+private:
+    static Origin derived(const char *op, std::vector<Origin> inputs) {
+        // The operation is known. A single exact source is not.
+        return {BaseKind::Derived, op, "low", std::move(inputs)};
+    }
+
+    const Variables &variables_;
+    size_t remaining_ = 128;
+};
+
 } // namespace
 
 // Visitor class for ctree traversal
 class ProvCollector : public decomp::CtreeVisitor {
 public:
-    ProvCollector(CtreeAnalyzer *analyzer,
-                  const std::vector<decomp::LocalVariable> &variables,
+    ProvCollector(const Variables &variables,
                   FunctionSummary &summary)
-        : analyzer_(analyzer), variables_(variables), summary_(summary) {}
+        : variables_(variables), summary_(summary) {}
 
     decomp::VisitAction visit_expression(decomp::ExpressionView expr) override {
         switch (expr.type()) {
@@ -49,23 +267,8 @@ public:
 
 private:
     void process_call(decomp::ExpressionView call_expr) {
-        ida::Result<decomp::ExpressionView> callee = call_expr.call_callee();
-        if (!callee) return;
-        if (callee->type() != decomp::ItemType::ExprObject
-            && callee->type() != decomp::ItemType::ExprHelper)
-            return;
-
-        ida::Address callee_ea = ida::BadAddress;
-        std::string callee_name;
-        if (callee->type() == decomp::ItemType::ExprObject) {
-            ida::Result<ida::Address> object_address = callee->object_address();
-            if (object_address)
-                callee_ea = static_cast<ida::Address>(*object_address);
-            callee_name = function_name_or_unknown(callee_ea);
-        } else if (callee->type() == decomp::ItemType::ExprHelper) {
-            ida::Result<std::string> helper = callee->helper_name();
-            callee_name = helper ? *helper : "";
-        }
+        auto target = call_target(call_expr);
+        if (target.ea == ida::BadAddress) return;
 
         ida::Result<std::size_t> arg_count = call_expr.call_argument_count();
         if (!arg_count) return;
@@ -73,23 +276,12 @@ private:
         for (size_t i = 0; i < *arg_count; i++) {
             ida::Result<decomp::ExpressionView> arg = call_expr.call_argument(i);
             if (!arg) continue;
-            auto origin = analyzer_->normalize_expr(*arg, variables_);
-
             ArgUse au;
-            au.call_ea = static_cast<ida::Address>(call_expr.address());
-            au.callee_ea = callee_ea;
-            au.arg_idx = (int)i;
-            au.origin_kind = origin.kind;
-            au.origin_id = origin.id;
-            au.origin_name = origin.name;
-            au.offset = origin.offset;
-            au.length = origin.length;
-            au.cast_txt = origin.cast_txt;
-            au.mode = origin.mode;
-            au.member_name = origin.member_name;
-            au.callee_name = callee_name;
-            au.confidence = origin.confidence;
-
+            au.call_ea = call_expr.address();
+            au.callee_ea = target.ea;
+            au.callee_name = target.name;
+            au.arg_idx = static_cast<int>(i);
+            au.origin = ExpressionOrigins(variables_).read(*arg);
             summary_.arg_uses.push_back(std::move(au));
         }
     }
@@ -99,69 +291,10 @@ private:
         ida::Result<decomp::ExpressionView> rhs = asg_expr.right();
         if (!lhs || !rhs) return;
 
-        // Check if LHS is a local variable
-        if (lhs->type() == decomp::ItemType::ExprVariable) {
-            std::string var_name;
-            int lhs_idx = -1;
-            bool is_param = false;
-
-            ida::Result<int> variable_index = lhs->variable_index();
-            if (variable_index && *variable_index >= 0
-                && static_cast<std::size_t>(*variable_index) < variables_.size()) {
-                const auto &lv = variables_[static_cast<std::size_t>(*variable_index)];
-                var_name = lv.name;
-                lhs_idx = *variable_index;
-                is_param = lv.is_argument;
-            }
-
-            // Handle function call return values specially
-            if (rhs->type() == decomp::ItemType::ExprCall) {
-                ida::Address callee_ea = ida::BadAddress;
-                std::string callee_name;
-
-                ida::Result<decomp::ExpressionView> callee = rhs->call_callee();
-                if (callee && callee->type() == decomp::ItemType::ExprObject) {
-                    ida::Result<ida::Address> object_address = callee->object_address();
-                    if (object_address)
-                        callee_ea = static_cast<ida::Address>(*object_address);
-                    callee_name = function_name_or_unknown(callee_ea);
-                } else if (callee && callee->type() == decomp::ItemType::ExprHelper) {
-                    ida::Result<std::string> helper = callee->helper_name();
-                    callee_name = helper ? *helper : "";
-                }
-
-                Alias alias;
-                alias.lhs_kind = is_param ? BaseKind::Param : BaseKind::Local;
-                alias.lhs_id = lhs_idx;
-                alias.lhs_name = var_name;
-                alias.rhs_kind = BaseKind::Return;
-                alias.rhs_id = (int)(callee_ea & 0xFFFFFFFF);
-                alias.rhs_name = callee_name;
-                alias.offset = 0;
-                alias.length = analyzer_->get_type_size(*rhs);
-                alias.confidence = "high";
-
-                summary_.aliases.push_back(std::move(alias));
-            } else {
-                auto rhs_origin = analyzer_->normalize_expr(*rhs, variables_);
-
-                if (rhs_origin.kind != BaseKind::Unknown) {
-                    Alias alias;
-                    alias.lhs_kind = is_param ? BaseKind::Param : BaseKind::Local;
-                    alias.lhs_id = lhs_idx;
-                    alias.lhs_name = var_name;
-                    alias.rhs_kind = rhs_origin.kind;
-                    alias.rhs_name = rhs_origin.name;
-                    alias.offset = rhs_origin.offset;
-                    alias.length = rhs_origin.length;
-                    alias.cast_txt = rhs_origin.cast_txt;
-                    alias.mode = rhs_origin.mode;
-                    alias.member_name = rhs_origin.member_name;
-                    alias.confidence = rhs_origin.confidence;
-
-                    summary_.aliases.push_back(std::move(alias));
-                }
-            }
+        if (lhs->type() == Op::ExprVariable) {
+            auto dst = ExpressionOrigins(variables_).read(*lhs);
+            if (dst.kind == BaseKind::Unknown) return;
+            summary_.aliases.push_back({dst.kind, dst.name, ExpressionOrigins(variables_).read(*rhs)});
         }
 
         // Check if LHS is a global write
@@ -197,7 +330,6 @@ private:
         summary_.global_accesses.push_back(std::move(ga));
     }
 
-    CtreeAnalyzer *analyzer_;
     const std::vector<decomp::LocalVariable> &variables_;
     FunctionSummary &summary_;
 };
@@ -220,497 +352,20 @@ bool CtreeAnalyzer::analyze_function(ida::Address func_ea, FunctionSummary &summ
 
     for (const auto &lv : *variables) {
         if (lv.is_argument) {
-            summary.params.push_back(lv.name);
+            summary.params.push_back(variable_name(lv));
         } else {
-            summary.locals.push_back(lv.name);
+            summary.locals.push_back(variable_name(lv));
         }
     }
 
     // Visit the ctree
-    ProvCollector collector(this, *variables, summary);
+    ProvCollector collector(*variables, summary);
     decomp::VisitOptions options;
     options.track_parents = true;
     ida::Result<int> visited = decompiled->visit(collector, options);
     if (!visited) return false;
 
     return true;
-}
-
-CtreeAnalyzer::ExprOrigin CtreeAnalyzer::normalize_expr(
-    decomp::ExpressionView expr,
-    const std::vector<decomp::LocalVariable> &variables) {
-    ExprOrigin result;
-
-    // Handle casts - unwrap and record
-    while (expr.type() == decomp::ItemType::ExprCast) {
-        ida::Result<std::string> type = expr.type_declaration();
-        if (type) result.cast_txt = *type;
-        ida::Result<decomp::ExpressionView> inner = expr.left();
-        if (!inner) return result;
-        expr = *inner;
-    }
-
-    switch (expr.type()) {
-        case decomp::ItemType::ExprVariable: {
-            // Local variable or parameter
-            ida::Result<int> variable_index = expr.variable_index();
-            if (variable_index && *variable_index >= 0
-                && static_cast<std::size_t>(*variable_index) < variables.size()) {
-                const auto &lv = variables[static_cast<std::size_t>(*variable_index)];
-                result.kind = lv.is_argument ? BaseKind::Param : BaseKind::Local;
-                result.id = lv.name;
-                result.name = lv.name;
-                result.length = lv.width;
-                result.confidence = "high";
-            }
-            break;
-        }
-
-        case decomp::ItemType::ExprObject: {
-            // Global variable or function
-            result.kind = BaseKind::Global;
-            ida::Result<ida::Address> object_address = expr.object_address();
-            ida::Address ea = object_address ? static_cast<ida::Address>(*object_address) : ida::BadAddress;
-            ida::Result<std::string> name = ida::name::get(ea);
-            result.id = std::format("0x{:X}", ea);
-            result.name = name && !name->empty() ? *name : result.id;
-            result.confidence = "high";
-            break;
-        }
-
-        case decomp::ItemType::ExprNumber: {
-            // Constant
-            result.kind = BaseKind::Constant;
-            ida::Result<std::uint64_t> value = expr.number_value();
-            result.id = value ? std::format("0x{:X}", *value) : "?";
-            result.name = result.id;
-            result.confidence = value ? "high" : "low";
-            break;
-        }
-
-        case decomp::ItemType::ExprString: {
-            // String constant
-            result.kind = BaseKind::Constant;
-            result.id = "str";
-            result.name = "(string)";
-            result.confidence = "high";
-            break;
-        }
-
-        case decomp::ItemType::ExprFloatNumber: {
-            // Floating point constant
-            result.kind = BaseKind::Constant;
-            result.id = "fnum";
-            result.name = "(float)";
-            result.confidence = "high";
-            break;
-        }
-
-        case decomp::ItemType::ExprSizeof: {
-            // sizeof operator - always constant
-            result.kind = BaseKind::Constant;
-            result.id = "sizeof";
-            result.name = "sizeof()";
-            result.confidence = "high";
-            break;
-        }
-
-        case decomp::ItemType::ExprRef: {
-            // Address-of operator
-            ida::Result<decomp::ExpressionView> left = expr.left();
-            if (!left) break;
-            auto inner = normalize_expr(*left, variables);
-            result = inner;
-            result.mode = "&";
-            break;
-        }
-
-        case decomp::ItemType::ExprDeref: {
-            // Dereference
-            ida::Result<decomp::ExpressionView> left = expr.left();
-            if (!left) break;
-            auto inner = normalize_expr(*left, variables);
-            result = inner;
-            result.mode = "*";
-            break;
-        }
-
-        case decomp::ItemType::ExprIndex: {
-            // Array indexing
-            ida::Result<decomp::ExpressionView> x = expr.left();
-            ida::Result<decomp::ExpressionView> y = expr.right();
-            if (!x || !y) break;
-            auto base = normalize_expr(*x, variables);
-            result = base;
-
-            // Calculate offset from index
-            if (y->type() == decomp::ItemType::ExprNumber) {
-                int elem_size = 1;
-                ida::Result<int> pointed_size = x->pointed_type_byte_width();
-                if (pointed_size) elem_size = *pointed_size;
-                ida::Result<std::uint64_t> value = y->number_value();
-                result.offset += (int)((value ? *value : 0) * elem_size);
-            } else {
-                // Non-constant index - lower confidence
-                result.confidence = "low";
-            }
-            break;
-        }
-
-        case decomp::ItemType::ExprMemberPtr:
-        case decomp::ItemType::ExprMemberRef: {
-            // Structure member access
-            ida::Result<decomp::ExpressionView> x = expr.left();
-            if (!x) break;
-            auto base = normalize_expr(*x, variables);
-            result = base;
-            ida::Result<std::uint32_t> offset = expr.member_offset();
-            if (offset) result.offset += static_cast<int>(*offset);
-
-            // Try to resolve member name
-            ida::Result<std::string> member = expr.member_name();
-            if (member) result.member_name = *member;
-            break;
-        }
-
-        case decomp::ItemType::ExprAdd: {
-            // Addition (often used for pointer arithmetic)
-            ida::Result<decomp::ExpressionView> x = expr.left();
-            ida::Result<decomp::ExpressionView> y = expr.right();
-            if (!x || !y) break;
-            auto left = normalize_expr(*x, variables);
-            if (left.kind != BaseKind::Unknown) {
-                result = left;
-                if (y->type() == decomp::ItemType::ExprNumber) {
-                    ida::Result<std::uint64_t> value = y->number_value();
-                    result.offset += (int)(value ? *value : 0);
-                } else {
-                    // Non-constant addend
-                    auto right = normalize_expr(*y, variables);
-                    if (right.kind != BaseKind::Unknown && right.kind != BaseKind::Constant) {
-                        result.kind = BaseKind::Derived;
-                        result.confidence = "low";
-                    }
-                }
-            } else {
-                auto right = normalize_expr(*y, variables);
-                result = right;
-                if (x->type() == decomp::ItemType::ExprNumber) {
-                    ida::Result<std::uint64_t> value = x->number_value();
-                    result.offset += (int)(value ? *value : 0);
-                }
-            }
-            break;
-        }
-
-        case decomp::ItemType::ExprSub: {
-            // Subtraction
-            ida::Result<decomp::ExpressionView> x = expr.left();
-            ida::Result<decomp::ExpressionView> y = expr.right();
-            if (!x || !y) break;
-            auto left = normalize_expr(*x, variables);
-            if (left.kind != BaseKind::Unknown) {
-                result = left;
-                if (y->type() == decomp::ItemType::ExprNumber) {
-                    ida::Result<std::uint64_t> value = y->number_value();
-                    result.offset -= (int)(value ? *value : 0);
-                } else {
-                    result.confidence = "low";
-                }
-            }
-            break;
-        }
-
-        case decomp::ItemType::ExprMul: {
-            // Multiplication (stride calculation for arrays)
-            ida::Result<decomp::ExpressionView> x = expr.left();
-            ida::Result<decomp::ExpressionView> y = expr.right();
-            if (!x || !y) break;
-            auto left = normalize_expr(*x, variables);
-            auto right = normalize_expr(*y, variables);
-            if (y->type() == decomp::ItemType::ExprNumber && left.kind != BaseKind::Unknown) {
-                result = left;
-                ida::Result<std::uint64_t> value = y->number_value();
-                result.offset *= (int)(value ? *value : 0);
-            } else if (x->type() == decomp::ItemType::ExprNumber && right.kind != BaseKind::Unknown) {
-                result = right;
-                ida::Result<std::uint64_t> value = x->number_value();
-                result.offset *= (int)(value ? *value : 0);
-            } else if (left.kind != BaseKind::Unknown) {
-                result = left;
-                result.confidence = "low";
-            }
-            break;
-        }
-
-        case decomp::ItemType::ExprDivSigned:
-        case decomp::ItemType::ExprDivUnsigned: {
-            // Division - taint flows through from numerator
-            ida::Result<decomp::ExpressionView> x = expr.left();
-            if (!x) break;
-            auto left = normalize_expr(*x, variables);
-            result = left;
-            result.confidence = "low";
-            break;
-        }
-
-        case decomp::ItemType::ExprModSigned:
-        case decomp::ItemType::ExprModUnsigned: {
-            // Modulo - taint flows through
-            ida::Result<decomp::ExpressionView> x = expr.left();
-            if (!x) break;
-            auto left = normalize_expr(*x, variables);
-            result = left;
-            result.confidence = "low";
-            break;
-        }
-
-        case decomp::ItemType::ExprShiftLeft: {
-            // Left shift
-            ida::Result<decomp::ExpressionView> x = expr.left();
-            ida::Result<decomp::ExpressionView> y = expr.right();
-            if (!x || !y) break;
-            auto base = normalize_expr(*x, variables);
-            result = base;
-            if (y->type() == decomp::ItemType::ExprNumber) {
-                ida::Result<std::uint64_t> value = y->number_value();
-                result.offset <<= (int)(value ? *value : 0);
-            }
-            break;
-        }
-
-        case decomp::ItemType::ExprShiftRightSigned:
-        case decomp::ItemType::ExprShiftRightUnsigned: {
-            // Right shift (signed/unsigned)
-            ida::Result<decomp::ExpressionView> x = expr.left();
-            ida::Result<decomp::ExpressionView> y = expr.right();
-            if (!x || !y) break;
-            auto base = normalize_expr(*x, variables);
-            result = base;
-            if (y->type() == decomp::ItemType::ExprNumber) {
-                ida::Result<std::uint64_t> value = y->number_value();
-                result.offset >>= (int)(value ? *value : 0);
-            }
-            break;
-        }
-
-        case decomp::ItemType::ExprBitAnd: {
-            // Bitwise AND - taint flows through, often used for masking
-            ida::Result<decomp::ExpressionView> x = expr.left();
-            ida::Result<decomp::ExpressionView> y = expr.right();
-            if (!x || !y) break;
-            auto left = normalize_expr(*x, variables);
-            auto right = normalize_expr(*y, variables);
-            // Prefer the non-constant operand
-            if (left.kind != BaseKind::Unknown && left.kind != BaseKind::Constant) {
-                result = left;
-            } else if (right.kind != BaseKind::Unknown && right.kind != BaseKind::Constant) {
-                result = right;
-            } else {
-                result = left;
-            }
-            break;
-        }
-
-        case decomp::ItemType::ExprBitOr: {
-            // Bitwise OR - both operands contribute
-            ida::Result<decomp::ExpressionView> x = expr.left();
-            ida::Result<decomp::ExpressionView> y = expr.right();
-            if (!x || !y) break;
-            auto left = normalize_expr(*x, variables);
-            auto right = normalize_expr(*y, variables);
-            if (left.kind != BaseKind::Unknown && left.kind != BaseKind::Constant) {
-                result = left;
-                if (right.kind != BaseKind::Unknown && right.kind != BaseKind::Constant) {
-                    result.kind = BaseKind::Derived;
-                    result.confidence = "low";
-                }
-            } else {
-                result = right;
-            }
-            break;
-        }
-
-        case decomp::ItemType::ExprXor: {
-            // Bitwise XOR - taint flows through
-            ida::Result<decomp::ExpressionView> x = expr.left();
-            ida::Result<decomp::ExpressionView> y = expr.right();
-            if (!x || !y) break;
-            auto left = normalize_expr(*x, variables);
-            auto right = normalize_expr(*y, variables);
-            if (left.kind != BaseKind::Unknown && left.kind != BaseKind::Constant) {
-                result = left;
-            } else {
-                result = right;
-            }
-            break;
-        }
-
-        case decomp::ItemType::ExprBitNot: {
-            // Bitwise NOT - taint flows through
-            ida::Result<decomp::ExpressionView> x = expr.left();
-            if (!x) break;
-            auto inner = normalize_expr(*x, variables);
-            result = inner;
-            break;
-        }
-
-        case decomp::ItemType::ExprNeg: {
-            // Negation - taint flows through
-            ida::Result<decomp::ExpressionView> x = expr.left();
-            if (!x) break;
-            auto inner = normalize_expr(*x, variables);
-            result = inner;
-            if (result.offset != 0) {
-                result.offset = -result.offset;
-            }
-            break;
-        }
-
-        case decomp::ItemType::ExprLogicalNot: {
-            // Logical NOT - result is boolean but tainted by operand
-            ida::Result<decomp::ExpressionView> x = expr.left();
-            if (!x) break;
-            auto inner = normalize_expr(*x, variables);
-            result = inner;
-            result.confidence = "low";
-            break;
-        }
-
-        case decomp::ItemType::ExprTernary: {
-            // Ternary operator: cond ? true_expr : false_expr
-            ida::Result<decomp::ExpressionView> y = expr.right();
-            ida::Result<decomp::ExpressionView> z = expr.third();
-            if (!y || !z) break;
-            auto true_val = normalize_expr(*y, variables);
-            auto false_val = normalize_expr(*z, variables);
-
-            // Prefer the branch with known origin
-            if (true_val.kind != BaseKind::Unknown) {
-                result = true_val;
-            } else {
-                result = false_val;
-            }
-            // Conditional merge always has low confidence
-            result.confidence = "low";
-            break;
-        }
-
-        case decomp::ItemType::ExprLogicalOr:
-        case decomp::ItemType::ExprLogicalAnd: {
-            // Logical OR/AND - result depends on both operands
-            ida::Result<decomp::ExpressionView> x = expr.left();
-            ida::Result<decomp::ExpressionView> y = expr.right();
-            if (!x || !y) break;
-            auto left = normalize_expr(*x, variables);
-            auto right = normalize_expr(*y, variables);
-            if (left.kind != BaseKind::Unknown) {
-                result = left;
-            } else {
-                result = right;
-            }
-            result.confidence = "low";
-            break;
-        }
-
-        // Comparison operators - taint flows through for data dependency
-        case decomp::ItemType::ExprEqual:
-        case decomp::ItemType::ExprNotEqual:
-        case decomp::ItemType::ExprSignedLT:
-        case decomp::ItemType::ExprSignedLE:
-        case decomp::ItemType::ExprSignedGT:
-        case decomp::ItemType::ExprSignedGE:
-        case decomp::ItemType::ExprUnsignedLT:
-        case decomp::ItemType::ExprUnsignedLE:
-        case decomp::ItemType::ExprUnsignedGT:
-        case decomp::ItemType::ExprUnsignedGE: {
-            // Track the first non-constant operand
-            ida::Result<decomp::ExpressionView> x = expr.left();
-            ida::Result<decomp::ExpressionView> y = expr.right();
-            if (!x || !y) break;
-            auto left = normalize_expr(*x, variables);
-            auto right = normalize_expr(*y, variables);
-            if (left.kind != BaseKind::Unknown && left.kind != BaseKind::Constant) {
-                result = left;
-            } else if (right.kind != BaseKind::Unknown && right.kind != BaseKind::Constant) {
-                result = right;
-            }
-            result.confidence = "low";
-            break;
-        }
-
-        case decomp::ItemType::ExprComma: {
-            // Comma operator - result is the right operand
-            ida::Result<decomp::ExpressionView> y = expr.right();
-            if (y) result = normalize_expr(*y, variables);
-            break;
-        }
-
-        case decomp::ItemType::ExprCall: {
-            // Function call - result is return value
-            ida::Address callee_ea = ida::BadAddress;
-            std::string callee_name;
-
-            ida::Result<decomp::ExpressionView> callee = expr.call_callee();
-            if (callee && callee->type() == decomp::ItemType::ExprObject) {
-                ida::Result<ida::Address> object_address = callee->object_address();
-                if (object_address) callee_ea = static_cast<ida::Address>(*object_address);
-                callee_name = function_name_or_unknown(callee_ea);
-            } else if (callee && callee->type() == decomp::ItemType::ExprHelper) {
-                ida::Result<std::string> helper = callee->helper_name();
-                callee_name = helper ? *helper : "";
-            }
-
-            result.kind = BaseKind::Return;
-            result.id = std::format("0x{:X}", callee_ea);
-            result.name = callee_name;
-            result.confidence = "med";
-            break;
-        }
-
-        case decomp::ItemType::ExprPreInc:
-        case decomp::ItemType::ExprPreDec:
-        case decomp::ItemType::ExprPostInc:
-        case decomp::ItemType::ExprPostDec: {
-            // Pre/post increment/decrement - taint flows through
-            ida::Result<decomp::ExpressionView> x = expr.left();
-            if (!x) break;
-            auto inner = normalize_expr(*x, variables);
-            result = inner;
-            break;
-        }
-
-        // Compound assignments - LHS is both source and destination
-        case decomp::ItemType::ExprAssignAdd:
-        case decomp::ItemType::ExprAssignSub:
-        case decomp::ItemType::ExprAssignMul:
-        case decomp::ItemType::ExprAssignShiftRightSigned:
-        case decomp::ItemType::ExprAssignShiftRightUnsigned:
-        case decomp::ItemType::ExprAssignShiftLeft:
-        case decomp::ItemType::ExprAssignDivSigned:
-        case decomp::ItemType::ExprAssignDivUnsigned:
-        case decomp::ItemType::ExprAssignModSigned:
-        case decomp::ItemType::ExprAssignModUnsigned:
-        case decomp::ItemType::ExprAssignBitAnd:
-        case decomp::ItemType::ExprAssignBitOr:
-        case decomp::ItemType::ExprAssignXor: {
-            // For compound assignment x op= y, the result flows from x
-            ida::Result<decomp::ExpressionView> x = expr.left();
-            if (x) result = normalize_expr(*x, variables);
-            break;
-        }
-
-        default:
-            // Unknown expression type
-            break;
-    }
-
-    return result;
-}
-
-int CtreeAnalyzer::get_type_size(decomp::ExpressionView expr) {
-    ida::Result<int> size = expr.type_byte_width();
-    return size ? *size : 0;
 }
 
 AliasChain CtreeAnalyzer::resolve_alias_chain(
@@ -726,7 +381,8 @@ AliasChain CtreeAnalyzer::resolve_alias_chain(
     for (const auto &alias : aliases) {
         // Only track local/param LHS assignments
         if (alias.lhs_kind == BaseKind::Local || alias.lhs_kind == BaseKind::Param) {
-            alias_map[alias.lhs_name] = &alias;
+            auto [it, unique] = alias_map.emplace(alias.lhs_name, &alias);
+            if (!unique) it->second = nullptr;
         }
     }
 
@@ -745,24 +401,31 @@ AliasChain CtreeAnalyzer::resolve_alias_chain(
             break;
         }
 
+        // Without reaching definitions, multiple writes do not establish a
+        // unique origin. Do not follow a transformed RHS as a plain alias.
+        if (!it->second || !it->second->rhs.steps.empty()
+            || it->second->rhs.kind == BaseKind::Derived || it->second->rhs.kind == BaseKind::Unknown) {
+            result.confidence = "low";
+            result.ultimate_origin = current;
+            break;
+        }
         const Alias &alias = *it->second;
-        result.accumulated_offset += alias.offset;
-        result.offset_deltas.push_back(alias.offset);
+        result.offset_deltas.push_back(0);
 
         // Determine confidence based on chain
-        if (alias.confidence == "low") {
+        if (alias.rhs.confidence == "low") {
             result.confidence = "low";
-        } else if (alias.confidence == "med" && result.confidence == "high") {
+        } else if (alias.rhs.confidence == "med" && result.confidence == "high") {
             result.confidence = "med";
         }
 
         // Check if RHS is another local/param that we can continue tracing
-        if (alias.rhs_kind == BaseKind::Local || alias.rhs_kind == BaseKind::Param) {
-            current = alias.rhs_name;
+        if (alias.rhs.kind == BaseKind::Local || alias.rhs.kind == BaseKind::Param) {
+            current = alias.rhs.name;
         } else {
             // Reached a non-local origin (global, constant, return value)
-            result.ultimate_origin = alias.rhs_name;
-            result.origin_kind = alias.rhs_kind;
+            result.ultimate_origin = alias.rhs.name;
+            result.origin_kind = alias.rhs.kind;
             break;
         }
 

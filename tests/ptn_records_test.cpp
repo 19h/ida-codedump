@@ -20,9 +20,9 @@ ArgUse pass_to(ida::Address dest, ida::Address site, std::string param) {
     use.callee_ea = dest;
     use.call_ea = site;
     use.arg_idx = 0;
-    use.origin_kind = BaseKind::Param;
-    use.origin_name = std::move(param);
-    use.confidence = "high";
+    use.origin.kind = BaseKind::Param;
+    use.origin.name = std::move(param);
+    use.origin.confidence = "high";
     return use;
 }
 }
@@ -38,10 +38,9 @@ int main() {
     }
     auto &first = functions.at(1);
     auto field = pass_to(2, 0x11, "arg");
-    field.member_name = "field";
-    field.mode = "&";
-    field.cast_txt = "void *";
-    field.confidence = "low";
+    field.origin.steps = {{OriginStep::Member, 0, "field"}, {OriginStep::AddressOf},
+                          {OriginStep::Cast, 0, "void *"}};
+    field.origin.confidence = "low";
     first.arg_uses.push_back(field);
     auto extra = pass_to(2, 0x12, "arg");
     extra.arg_idx = 1;
@@ -53,27 +52,37 @@ int main() {
     Alias alias{};
     alias.lhs_kind = BaseKind::Local;
     alias.lhs_name = "v1";
-    alias.rhs_kind = BaseKind::Param;
-    alias.rhs_name = "arg";
-    alias.offset = -8;
-    alias.mode = "*";
-    alias.confidence = "low";
+    alias.rhs.kind = BaseKind::Param;
+    alias.rhs.name = "arg";
+    alias.rhs.steps = {{OriginStep::Offset, -8}, {OriginStep::Dereference}};
+    alias.rhs.confidence = "low";
     first.aliases.push_back(alias);
     functions.at(2).aliases.push_back(alias);
     Alias indirect{};
     indirect.lhs_kind = BaseKind::Local;
     indirect.lhs_name = "v2";
-    indirect.rhs_kind = BaseKind::Return;
+    indirect.rhs.kind = BaseKind::Return;
     first.aliases.push_back(indirect);
     first.global_accesses.push_back({0x100000001ULL, "", true, 0x15});
     functions.at(2).global_accesses.push_back({0x3000, "source", false, 0x25});
 
+    Origin shift{BaseKind::Derived, "shl", "low",
+                 {{BaseKind::Constant, "0x1"}, {BaseKind::Param, "arg"}}};
+    first.aliases.push_back({BaseKind::Local, "bits", shift});
+    Origin nested{BaseKind::Param, "arg", "high"};
+    nested.steps = {{OriginStep::Dereference}, {OriginStep::Cast, 0, "char *"},
+                    {OriginStep::Offset, INT64_MIN}, {OriginStep::Dereference}};
+    first.aliases.push_back({BaseKind::Local, "nested", nested});
+    first.aliases.push_back({BaseKind::Local, "fn", {BaseKind::Function, "fun2", "high"}});
     PTNEmitter emitter(functions);
     auto code = emitter.per_function_annotations(2);
     auto standalone = emitter.emit_ptn({}, 2);
     auto hints = emitter.per_instruction_hints(2);
     for (const std::string *text : {&code.at(1), &standalone}) {
         check(text->contains("A:L(v1):=P(arg)@[-0x8:?]* {conf=low}"), "signed load and alias confidence");
+        check(text->contains("A:L(bits):=D(shl,C(0x1),P(arg)) {conf=low}"), "computed shift");
+        check(text->contains("A:L(nested):=P(arg)*:(char *)@[-0x8000000000000000:?]*"), "step order");
+        check(text->contains("A:L(fn):=F(fun2)"), "function reference");
         check(text->contains("A:L(v2):=R(?)"), "indirect return must not name the caller");
         check(text->contains("E:P(arg).field&:(void *) {conf=low,cs=0x11} -> A(fun2,0)"), "outbound origin");
         check(text->contains("G:F(fun1) -> G(0x100000001)"), "write-only global");

@@ -1,0 +1,100 @@
+"""Run cdump on copies of raw binaries and compare PTN across all text outputs."""
+import argparse
+from collections import Counter
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+
+
+def require(condition, message):
+    if not condition:
+        raise AssertionError(message)
+
+
+def verify(code, standalone, asm):
+    records = re.findall(r"^// @PTN (\w:.*)$", code, re.M)
+    require(records, "no PTN records")
+    lines = standalone.splitlines()
+    require(lines[0] == "#PTN v1", "missing PTN version")
+    scopes = [record[2:] for record in records if record.startswith("D:")]
+    require(scopes, "no functions")
+    if len(scopes) > 1:
+        require(lines.pop(1) == "D:" + ";".join(scopes), "dictionary differs from inline scopes")
+    require(records == lines[1:], "standalone records differ from code")
+    headers = re.findall(r"^; // @PTN (\w:.*)$", asm, re.M)
+    require(records == headers, "assembly records differ from code")
+
+    functions = {}
+    calls, incoming = Counter(), Counter()
+    for record in records:
+        require("A(F?," not in record and "cs=0xFFFFFFFFFFFFFFFF" not in record, record)
+        if record.startswith("D:"):
+            fid, name = re.fullmatch(r"D:(F\d+)=0x[0-9A-F]+,(.*)", record).groups()
+            require(fid not in functions, "duplicate scope " + fid)
+            functions[fid] = name
+        elif record.startswith("I:"):
+            src, caller, meta = re.fullmatch(r"I:(.*) \{caller=(F\d+),(.*)\} -> P\(.*\)", record).groups()
+            incoming[caller, name, src, meta] += 1
+        elif record.startswith("E:"):
+            src, meta, dest = re.fullmatch(r"E:(.*) \{(.*)\} -> A\((.*),\d+\)", record).groups()
+            calls[fid, dest, src, meta] += 1
+    require(not incoming - calls, f"unmatched incoming edges: {(incoming - calls).most_common(3)}")
+    return len(functions), len(records), sum(incoming.values())
+
+
+def verify_flows(code):
+    # Find the sink by its distinctive argument, including in stripped PE files.
+    edges = re.findall(r"^// @PTN E:(.*) \{.*\} -> A\((.*),0\)$", code, re.M)
+    sinks = {dest for src, dest in edges if src == "C(0xFEDCBA9876543210)"}
+    require(len(sinks) == 1, "missing or ambiguous observe()")
+    args = [src for src, dest in edges if dest in sinks]
+    literals = [src for src in args if src.startswith("C(")]
+    require(literals == ["C(0xFEDCBA9876543210)", "C(0x0)"], f"wrong literals: {literals}")
+    # Optimized ARM builds can assign a load to a temporary before the call.
+    probe = next(block for block in code.split("// @PTN D:") if "E:C(0xFEDCBA9876543210)" in block)
+    for offset in ("-0x18", "0x10"):
+        marker = f"@[{offset}:?]"
+        direct = any(marker in arg and arg.endswith("*") for arg in args)
+        aliases = re.findall(r"^// @PTN A:(L\(.*?\)):=(.*) \{", probe, re.M)
+        temporary = any(dst in args and marker in src and src.endswith("*") for dst, src in aliases)
+        require(direct or temporary, "missing load at " + offset)
+    require(any(arg.startswith("D(add,") and "C(0x25)" in arg for arg in args), "missing scalar add")
+    require(not re.search(r":=R\(F\d+\)", code), "indirect return attributed to caller")
+
+
+def dump(exe, binary, fmt):
+    with tempfile.TemporaryDirectory() as tmp:
+        # idalib can create or remove database sidecars next to its input.
+        copy = Path(tmp) / binary.name
+        shutil.copyfile(binary, copy)
+        dest = Path(tmp) / "dump.txt"
+        subprocess.run([exe, "--ptn", "--format", fmt, "-o", dest, copy], check=True)
+        return dest.read_text(encoding="utf-8", errors="replace")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--cdump", type=Path, default=Path("build/cdump"))
+    parser.add_argument("--flows", action="store_true", help="also check the flows.c fixture")
+    parser.add_argument("binaries", type=Path, nargs="+")
+    args = parser.parse_args()
+    failures = 0
+    for binary in args.binaries:
+        try:
+            print(f"Checking {binary}", file=sys.stderr)
+            code, standalone, asm = (dump(args.cdump, binary, fmt) for fmt in ("code", "ptn", "asm"))
+            functions, records, inbound = verify(code, standalone, asm)
+            if args.flows:
+                verify_flows(code)
+            print(f"{binary}\t{functions}\t{records}\t{inbound}", flush=True)
+        except (AssertionError, OSError, subprocess.CalledProcessError) as error:
+            print(f"FAIL {binary}: {error}", file=sys.stderr)
+            failures += 1
+    return int(failures != 0)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
