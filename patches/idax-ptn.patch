@@ -3,7 +3,8 @@ diff --git a/include/ida/decompiler.hpp b/include/ida/decompiler.hpp
 +++ b/include/ida/decompiler.hpp
 @@ -1540,4 +1540,10 @@
      [[nodiscard]] Result<std::vector<LocalVariable>> variables() const;
-
+-
++
 +    /// Local-variable indices in formal argument order (cfunc_t::argidx).
 +    [[nodiscard]] Result<std::vector<int>> argument_indices() const;
 +
@@ -17,7 +18,8 @@ diff --git a/src/decompiler.cpp b/src/decompiler.cpp
 +++ b/src/decompiler.cpp
 @@ -5126,4 +5126,18 @@
  }
-
+-
++
 +Result<std::vector<int>> DecompiledFunction::argument_indices() const {
 +    CHECK_IMPL();
 +    const auto& indices = impl_->cfunc->argidx;

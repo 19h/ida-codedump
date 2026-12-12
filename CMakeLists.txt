@@ -97,7 +97,8 @@ file(READ "${idax_SOURCE_DIR}/include/ida/decompiler.hpp" _idax_decompiler_heade
 if(NOT _idax_decompiler_header MATCHES "argument_indices[(][)] const"
    OR NOT _idax_decompiler_header MATCHES "map_fictitious_address[(]Address")
     execute_process(
-        COMMAND git apply "${CMAKE_CURRENT_SOURCE_DIR}/patches/idax-ptn.patch"
+        # The source and patch can have different checkout line endings.
+        COMMAND git apply --ignore-space-change "${CMAKE_CURRENT_SOURCE_DIR}/patches/idax-ptn.patch"
         WORKING_DIRECTORY "${idax_SOURCE_DIR}"
         RESULT_VARIABLE _idax_ptn_result
         ERROR_VARIABLE _idax_ptn_error
