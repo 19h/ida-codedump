@@ -122,11 +122,10 @@ std::string PTNEmitter::fmt_node_G(ida::Address ea, std::optional<int> off, std:
     return ss.str();
 }
 
-std::string PTNEmitter::fmt_node_C(uint64_t val, const std::map<std::string, std::string> &meta) {
-    std::ostringstream ss;
-    ss << "C(0x" << std::hex << std::uppercase << val << ")";
-    ss << fmt_meta(meta);
-    return ss.str();
+std::string PTNEmitter::fmt_node_C(const std::string &literal, const std::map<std::string, std::string> &meta) {
+    // The analyzer stores the full integer literal in the origin name. Other
+    // constants have descriptive labels but no numeric value.
+    return (literal.starts_with("0x") ? "C(" + literal + ")" : "C(?)") + fmt_meta(meta);
 }
 
 std::string PTNEmitter::fmt_node_R(const std::string &fid_str, const std::string &name, const std::map<std::string, std::string> &meta) {
@@ -156,7 +155,7 @@ std::string PTNEmitter::fmt_origin(BaseKind kind, ida::Address fea, int idx, con
         case BaseKind::Global:
             return fmt_node_G(idx, off, length, name, member, meta);
         case BaseKind::Constant:
-            return fmt_node_C(idx, meta);
+            return fmt_node_C(name, meta);
         case BaseKind::Return:
             return fmt_node_R(fid_str, name, meta);
         default:

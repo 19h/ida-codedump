@@ -459,7 +459,7 @@ PTN ("Provenance Tracking Notation") is the compact dataflow notation codedump e
 | `L(name)` | local variable |
 | `P(name)` | parameter |
 | `G(name\|addr)` | global |
-| `C(val)` | constant |
+| `C(val)` | integer origin in hexadecimal, e.g. `C(0x2A)`. `C(0x0)` denotes zero. `C(?)` denotes a constant without a known integer value. |
 | `R(func)` | a function's return value |
 | `A(callee,i)` | argument slot *i* of a call to *callee* |
 | `F(func)` | a function as a whole |

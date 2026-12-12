@@ -310,3 +310,8 @@ if(NOT MSVC)
     target_compile_options(codedump_hexrays_abi_test PRIVATE -Wall -Wextra -Wpedantic)
 endif()
 add_test(NAME codedump.hexrays_abi COMMAND codedump_hexrays_abi_test)
+
+# Exercise the text emitters with synthetic summaries, without loading IDA.
+add_executable(codedump_ptn_constants_test tests/ptn_constants_test.cpp src/analysis/ptn_emitter.cpp)
+target_include_directories(codedump_ptn_constants_test PRIVATE src "${idax_SOURCE_DIR}/include")
+add_test(NAME codedump.ptn_constants COMMAND codedump_ptn_constants_test)

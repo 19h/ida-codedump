@@ -52,7 +52,7 @@ private:
     std::string fmt_node_A(const std::string &fid_or_name, int arg_index, const std::map<std::string, std::string> &meta);
     std::string fmt_node_G(ida::Address ea, std::optional<int> off, std::optional<int> length, const std::string &name,
                            const std::string &member, const std::map<std::string, std::string> &meta);
-    std::string fmt_node_C(uint64_t val, const std::map<std::string, std::string> &meta);
+    std::string fmt_node_C(const std::string &literal, const std::map<std::string, std::string> &meta);
     std::string fmt_node_R(const std::string &fid, const std::string &name, const std::map<std::string, std::string> &meta);
     std::string fmt_node_F(const std::string &fid, const std::string &name, const std::map<std::string, std::string> &meta);
 

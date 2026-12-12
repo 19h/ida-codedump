@@ -279,9 +279,9 @@ CtreeAnalyzer::ExprOrigin CtreeAnalyzer::normalize_expr(
             // Constant
             result.kind = BaseKind::Constant;
             ida::Result<std::uint64_t> value = expr.number_value();
-            result.id = std::format("0x{:x}", value ? *value : 0);
+            result.id = value ? std::format("0x{:X}", *value) : "?";
             result.name = result.id;
-            result.confidence = "high";
+            result.confidence = value ? "high" : "low";
             break;
         }
 
