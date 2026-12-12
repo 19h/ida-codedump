@@ -487,7 +487,11 @@ Passing a string or array by address can produce `G(message)&` even when the pse
 
 A call to a function outside the selection uses its name or full address. After `--max-chars` drops function blocks, only retained functions can supply caller IDs or intermediate forwarding hops. Only known formal parameters receive `I:` records. Parameter slots follow Hex-Rays’ `argidx` order, including when integer and floating-point parameters use different register banks. Extra variadic arguments still have `E:` records.
 
-Operations on an origin read from left to right. For example, `P(p)*:(char *)@[-0x3:?]*` dereferences `p`, casts the result to a character pointer, then reads three bytes before that pointer. Slice offsets are signed byte displacements. The analyzer scales typed pointer arithmetic by the element width. It only reinterprets an unsigned 32-bit subscript as negative when the decoded memory operand confirms that displacement.
+Operations on an origin read from left to right. For example, `P(p)*:(char *)@[-0x3:?]*` dereferences `p`, casts the result to a character pointer, then reads three bytes before that pointer. Slice offsets are signed byte displacements. The analyzer scales typed pointer arithmetic by the element width.
+
+Hex-Rays can print the same `0xFFFFFFFF` for a pointer adjustment of `-1` and a genuine large positive index. PTN checks the decoded displacement, arithmetic instruction or a known source register value before interpreting the high bit as a sign. An ambiguous narrow operand stays in a computed expression with its original bits. This check applies to pointer offsets and leaves scalar literals unchanged.
+
+An assignment can target part of a variable. For example, `A:D(LODWORD,L(v8)):=C(0x0)` writes zero to the low 32 bits of `v8`. It leaves the upper bits unspecified and prevents the alias resolver from treating the whole variable as zero.
 
 Computed values preserve their inputs. For example, `1 << x` gives `D(shl,C(0x1),P(x))` when `x` is a parameter. Scalar additions use `D(add,...)`. Decompiler helpers such as `HIBYTE` also use `D`. The `D:` record prefix still introduces a function dictionary. A computed origin has low confidence as a single-source alias. Each record visits up to 128 expression nodes with a maximum depth of 48.
 
@@ -503,11 +507,15 @@ cc -O0 -fno-builtin-modf tests/ptn/mixed.c -lm -o build/mixed
 python3 tests/ptn/verify.py build/mixed
 cc -O0 -c tests/ptn/objects.c -o build/objects.o
 python3 tests/ptn/verify.py --objects build/objects.o
+cc -O0 tests/ptn/offsets.c -o build/offsets
+python3 tests/ptn/verify.py --offsets build/offsets
 ```
 
-The `--flows` checks are specific to the supplied fixture. They check actual literals, loads, scalar arithmetic, indirect returns and global access directions independently of agreement between formats. A separate size-limited run checks that the seed remains and inbound records from omitted callers disappear.
+The `--flows` checks are specific to the supplied fixture. They check actual literals, loads, scalar arithmetic, indirect returns and global access directions independently of agreement between formats. If the decompiler splits a 64-bit argument into two words on ELF32, the verifier checks the word order against the file's byte order. A separate size-limited run checks that the seed remains and inbound records from omitted callers disappear.
 
 The `--objects` checks use a relocatable Mach-O or ELF object with its symbols intact. They cover conditional string addresses, direct calls to unresolved symbols, indirect calls through global pointers, and reads of scalar, array and pointer storage.
+
+The `--offsets` checks use a 64-bit build with symbols. They compare backward pointer adjustments, positive offsets at and above `0xFFFFFFFF`, adjacent loads and scalar constants. The verifier only analyzes the fixture and does not execute it.
 
 #### Reading a PTN trace
 

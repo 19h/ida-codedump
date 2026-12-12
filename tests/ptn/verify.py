@@ -19,14 +19,20 @@ def verify_assignments(code):
     # unambiguous single-statement lines with Hex-Rays' default variable names.
     # Preserve multiplicity: the same local may be assigned many times.
     variable = r"(?:[av]\d+|result)"
+    helper = r"S?(?:LO|HI)?(?:BYTE|WORD|DWORD|QWORD)\d*"
+    partial = re.compile(rf"^[ \t]*({helper})\(({variable})\) = ", re.M)
+    destination = re.compile(rf"^// @PTN A:D\(({helper}),[LP]\(({variable})\)\):=", re.M)
     statement = re.compile(
-        rf"^[ \t]*({variable}) = (?:({variable})|(0x[0-9a-fA-F]+|0|[1-9][0-9]*)(?:[uU]?[lL]{{1,2}}|[uU])?);"
+        rf"(?:^[ \t]*({variable}) = |{partial.pattern})"
+        rf"(?:({variable})|(0x[0-9a-fA-F]+|0|[1-9][0-9]*)(?:[uU]?[lL]{{1,2}}|[uU])?);"
         r"[ \t]*(?://.*)?$", re.M)
     alias = re.compile(
-        rf"^// @PTN A:[LP]\(({variable})\):=(?:[LP]\(({variable})\)|C\((0x[0-9A-F]+)\)) \{{conf=", re.M)
+        rf"(?:^// @PTN A:[LP]\(({variable})\):=|{destination.pattern})"
+        rf"(?:[LP]\(({variable})\)|C\((0x[0-9A-F]+)\)) \{{conf=", re.M)
 
     def pairs(pattern, text):
-        return Counter((dst, src or int(number, 0)) for dst, src, number in pattern.findall(text))
+        return Counter((dst or part, op, src or int(number, 0))
+                       for dst, op, part, src, number in pattern.findall(text))
 
     for block in code.split("// @PTN D:")[1:]:
         annotations, _, body = block.partition("// --- Function: ")
@@ -34,6 +40,9 @@ def verify_assignments(code):
         missing = pairs(statement, body) - pairs(alias, annotations)
         if missing:
             raise AssertionError(f"{block.splitlines()[0]} missing assignments: {missing.most_common(5)}")
+        missing = Counter(partial.findall(body)) - Counter(destination.findall(annotations))
+        if missing:
+            raise AssertionError(f"{block.splitlines()[0]} missing partial writes: {missing.most_common(5)}")
 
 
 def verify_sites(asm):
@@ -135,23 +144,41 @@ def verify(code, standalone, asm):
     return len(functions), len(records), sum(incoming.values())
 
 
-def verify_flows(code):
+def verify_flows(code, binary=None):
     # Find the sink by its distinctive argument, including in stripped PE files.
-    edges = re.findall(r"^// @PTN E:(.*) \{.*\} -> A\((.*),0\)$", code, re.M)
-    sinks = {dest for src, dest in edges if src == "C(0xFEDCBA9876543210)"}
+    edges = re.findall(r"^// @PTN E:(.*) \{.*\} -> A\((.*),(\d+)\)$", code, re.M)
+    word, high, low, zero = "C(0xFEDCBA9876543210)", "C(0xFEDCBA98)", "C(0x76543210)", "C(0x0)"
+    split = any(src == high for src, _, _ in edges)
+    marker = high if split else word
+    sinks = {dest for src, dest, _ in edges if src == marker}
     require(len(sinks) == 1, "missing or ambiguous observe()")
-    args = [src for src, dest in edges if dest in sinks]
-    literals = [src for src in args if src.startswith("C(")]
-    require(literals == ["C(0xFEDCBA9876543210)", "C(0x0)"], f"wrong literals: {literals}")
-    # Optimized ARM builds can assign a load to a temporary before the call.
-    probe = next(block for block in code.split("// @PTN D:") if "E:C(0xFEDCBA9876543210)" in block)
+    args = [src for src, dest, _ in edges if dest in sinks]
+    if split:
+        # Some 32-bit decompilations expose two arguments. Check their order
+        # independently using EI_DATA from the input ELF header.
+        require(binary is not None, "split arguments require an input ELF")
+        with binary.open("rb") as stream:
+            header = stream.read(6)
+        require(header in (b"\x7fELF\x01\x01", b"\x7fELF\x01\x02"), "expected ELF32")
+        halves = (low, high) if header[5] == 1 else (high, low)
+        slots = [slot for _, dest, slot in edges if dest in sinks]
+        require(slots == ["0", "1"] * (len(args) // 2), "unpaired argument slots")
+        literals = [(a, b) for a, b in zip(args[::2], args[1::2]) if a.startswith("C(") and b.startswith("C(")]
+        require(literals == [halves, (zero, zero)], f"wrong literal halves: {literals}")
+    else:
+        literals = [src for src in args if src.startswith("C(")]
+        require(literals == [word, zero], f"wrong literals: {literals}")
+    # Optimized builds can assign a load to a temporary before the call.
+    probe = next(block for block in code.split("// @PTN D:") if "E:" + marker in block)
     for offset in ("-0x18", "0x10"):
         marker = f"@[{offset}:?]"
         direct = any(marker in arg and arg.endswith("*") for arg in args)
         aliases = re.findall(r"^// @PTN A:(L\(.*?\)):=(.*) \{", probe, re.M)
         temporary = any(dst in args and marker in src and src.endswith("*") for dst, src in aliases)
         require(direct or temporary, "missing load at " + offset)
-    require(any(arg.startswith("D(add,") and "C(0x25)" in arg for arg in args), "missing scalar add")
+    additions = re.findall(r"^// @PTN A:D\(LODWORD,(L\(\w+\))\):=D\(add,.*C\(0x25\)", probe, re.M)
+    require(any((arg.startswith("D(add,") and "C(0x25)" in arg) or arg in additions for arg in args),
+            "missing scalar add")
     require(not re.search(r":=R\(F\d+\)", code), "indirect return attributed to caller")
 
     # The fixture has one function that only stores to two globals, reading a
@@ -163,10 +190,37 @@ def verify_flows(code):
         reads = set(re.findall(r"^// @PTN G:G\((.*?)\) -> F\(", block, re.M))
         accesses.append((writes, reads))
     stores = [w for w, r in accesses if len(w) == 2 and len(r) == 1 and w.isdisjoint(r)]
-    updates = [w for w, r in accesses if len(w) == 3 and w <= r]
+    # MIPS32 can name both word halves of two updated 64-bit objects.
+    updates = [w for w, r in accesses if (len(w) == 3 or (split and len(w) == 5)) and w <= r]
     require(len(stores) == 1, "wrong direction for write_only globals")
     require(len(updates) == 1, "missing read or write for an updated global")
     require(len(stores[0] & updates[0]) == 1, "sample must be the one shared destination")
+
+
+def verify_offsets(code):
+    # PPC64 ELF can give the local entry point a numeric suffix.
+    def arguments(function, callee):
+        blocks = [b for b in code.split("// @PTN D:")[1:]
+                  if re.search(rf",_?{function}(?:_\d+)?$", b.splitlines()[0])]
+        require(blocks, f"missing {function}")
+        values = []
+        for block in blocks:
+            aliases = dict(re.findall(r"^// @PTN A:(L\(\w+\)):=(.*) \{", block, re.M))
+            for arg in re.findall(rf"^// @PTN E:(.*) \{{.*\}} -> A\(_?{callee}(?:_\d+)?,0\)$", block, re.M):
+                values.append(aliases.get(arg, arg))
+        return values
+
+    for name, expected in (("backwards", ["-0x1", "-0xC", "-0x10000"]),
+                           ("forwards", ["0xFFFFFFFF", "0x100000000"]),
+                           ("pair", ["-0x10", "-0x8"])):
+        args = arguments(name, "consume" if name == "pair" else "save")
+        offsets = [offset for arg in args for offset in re.findall(r"@\[(-?0x[0-9A-F]+):", arg)]
+        require(len(args) == len(expected) and offsets == expected, f"{name}: wrong offsets {args}")
+        if name == "pair":
+            require(all(arg.endswith("*") for arg in args), f"missing pair loads: {args}")
+    args = arguments("scalar", "consume")
+    require(len(args) == 2 and args[0] == "C(0xFFFFFFFD)" and args[1].startswith("D(add,")
+            and "C(0xFFFFFFFF)" in args[1], f"wrong scalar origins: {args}")
 
 
 def verify_objects(code):
@@ -201,7 +255,7 @@ def verify_objects(code):
 
 def verify_pruned(exe, binary, code):
     # Choose a non-recursive destination with a real caller, even without symbols.
-    block = next((b for b in code.split("// @PTN D:")[1:] if "I:C(0xFEDCBA9876543210)" in b), None)
+    block = next((b for b in code.split("// @PTN D:")[1:] if re.search(r"I:C\(0xFEDCBA98(?:76543210)?\)", b)), None)
     require(block, "no incoming fixture literal")
     address = block.split("=", 1)[1].split(",", 1)[0]
     limited = dump(exe, binary, "code", "-f", address, "--caller-depth", "1",
@@ -227,6 +281,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--cdump", type=Path, default=Path("build/cdump"))
     fixture = parser.add_mutually_exclusive_group()
+    fixture.add_argument("--offsets", action="store_true", help="also check the 64-bit offsets.c fixture")
     fixture.add_argument("--objects", action="store_true", help="also check the objects.c fixture")
     fixture.add_argument("--flows", action="store_true", help="also check the flows.c fixture")
     parser.add_argument("binaries", type=Path, nargs="+")
@@ -237,10 +292,12 @@ def main():
             print(f"Checking {binary}", file=sys.stderr)
             code, standalone, asm = (dump(args.cdump, binary, fmt) for fmt in ("code", "ptn", "asm"))
             functions, records, inbound = verify(code, standalone, asm)
+            if args.offsets:
+                verify_offsets(code)
             if args.objects:
                 verify_objects(code)
             if args.flows:
-                verify_flows(code)
+                verify_flows(code, binary)
                 verify_pruned(args.cdump, binary, code)
             print(f"{binary}\t{functions}\t{records}\t{inbound}", flush=True)
         except (AssertionError, OSError, subprocess.CalledProcessError) as error:

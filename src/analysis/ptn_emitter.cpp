@@ -168,9 +168,8 @@ void PTNEmitter::records(const Selection &targets, int depth, bool hints, const 
         if (!hints) {
             emit(ea, ida::BadAddress, "D:" + fid(ea) + "=" + hex(ea) + "," + fn.func_name);
             for (const auto &alias : fn.aliases) {
-                auto src = origin(alias.rhs);
-                emit(ea, ida::BadAddress, std::format("A:{}({}):={} {{conf={}}}",
-                     base_kind_char(alias.lhs_kind), alias.lhs_name, src, alias.rhs.confidence));
+                emit(ea, ida::BadAddress, std::format("A:{}:={} {{conf={}}}",
+                     origin(alias.lhs), origin(alias.rhs), alias.rhs.confidence));
             }
             for (size_t i = 0; i < fn.params.size(); ++i) {
                 auto it = inbound.find({ea, static_cast<int>(i)});
@@ -269,8 +268,9 @@ std::string PTNEmitter::emit_ptn_json(const Selection &start_eas, int /*callee_d
         for (const auto &alias : summaries_.at(ea).aliases) {
             separator();
             ss << "{\"func\": {\"fid\": \"" << fid(ea) << "\"}, "
-               << "\"dst\": {\"kind\": \"" << base_kind_char(alias.lhs_kind)
-               << "\", \"name\": " << json_string(alias.lhs_name) << "}, "
+               << "\"dst\": {\"kind\": \"" << base_kind_char(alias.lhs.kind)
+               << "\", \"name\": " << json_string(alias.lhs.name)
+               << ", \"origin\": " << json_string(origin(alias.lhs)) << "}, "
                << "\"src\": {\"kind\": \"" << base_kind_char(alias.rhs.kind)
                << "\", \"name\": " << json_string(alias.rhs.name)
                << ", \"origin\": " << json_string(origin(alias.rhs)) << "}}";

@@ -14,6 +14,17 @@
 #include <format>
 #include <utility>
 
+// Inspect the SDK operands directly. idax exposes the immediate value but
+// not the ARM immediate shift, and the rendered operand is user-editable.
+#include "common/warn_off.h"
+#include <pro.h>
+#include <ida.hpp>
+#include <idp.hpp>
+#include <ua.hpp>
+#include <allins.hpp>
+#include <regfinder.hpp>
+#include "common/warn_on.h"
+
 namespace codedump {
 
 namespace {
@@ -118,6 +129,65 @@ const char *binary_operator(Op op) {
     }
 }
 
+// A ctree pointer addition can encode -1 as either 0xFFFFFFFF or a
+// sign-extended value. An actual +0xFFFFFFFF can occur in the same function.
+// Use only the decoded operation that produced the operand as evidence.
+bool confirms_displacement(ida::Address ea, std::int64_t delta, std::uint64_t stride) {
+    if (ea == ida::BadAddress) return false;
+    insn_t insn;
+    if (decode_insn(&insn, ea) <= 0) return false;
+    const auto processor = PH.id;
+    const auto op = insn.itype;
+    if (processor == PLFM_386 && op == NN_dec && insn.ops[0].type == o_reg)
+        return delta == -1;
+
+    const auto encoded = static_cast<std::uint64_t>(delta);
+    // A large addend can be materialized in a register. Query the values
+    // before the ADD and only accept a unique, exact match from a source.
+    const bool add = (processor == PLFM_PPC && op == PPC_add)
+        || (processor == PLFM_RISCV && op == RISCV_add)
+        || (processor == PLFM_ARM && op == ARM_add)
+        || (processor == PLFM_MIPS && (op == MIPS_addu || op == MIPS_daddu));
+    if (add && insn.ops[1].type == o_reg && insn.ops[2].type == o_reg) {
+        for (int i : {1, 2}) {
+            uint64 value = 0;
+            if (find_reg_value(&value, ea, insn.ops[i].reg) == 1 && value == encoded)
+                return true;
+        }
+        return false;
+    }
+    for (const auto &operand : insn.ops) {
+        if (operand.type == o_void) break;
+        if (operand.type == o_displ) {
+            // op_t::addr stores the byte displacement. AArch64 pair loads
+            // also describe the adjacent element using the same address.
+            if (operand.addr == encoded) return true;
+            if (processor == PLFM_ARM && (op == ARM_ldp || op == ARM_stp)
+                && insn.ops[0].type == o_reg && insn.ops[1].type == o_reg
+                && get_dtype_size(insn.ops[0].dtype) == stride
+                && get_dtype_size(insn.ops[1].dtype) == stride
+                && operand.addr + stride == encoded)
+                return true;
+        }
+        if (operand.type != o_imm) continue;
+        auto imm = static_cast<std::uint64_t>(operand.value);
+        if (processor == PLFM_ARM && (op == ARM_add || op == ARM_sub)) {
+            // ARM's o_imm shift count is op_t::specval (ishcnt).
+            if (operand.specval == 12) imm <<= 12;
+            else if (operand.specval != 0) continue;
+            return (op == ARM_sub ? 0 - imm : imm) == encoded;
+        }
+        if (processor == PLFM_386 && op == NN_sub) return 0 - imm == encoded;
+        if (processor == PLFM_PPC && op == PPC_addis) return (imm << 16) == encoded;
+        if ((processor == PLFM_386 && op == NN_add)
+            || (processor == PLFM_PPC && op == PPC_addi)
+            || (processor == PLFM_RISCV && op == RISCV_addi)
+            || (processor == PLFM_MIPS && (op == MIPS_addiu || op == MIPS_daddiu)))
+            return imm == encoded;
+    }
+    return false;
+}
+
 // Decode displacements independently of host int width. Keep an expression
 // instead of wrapping a byte offset that does not fit the signed PTN slice.
 std::optional<std::int64_t> displacement(Expr expr, Expr number, std::int64_t stride) {
@@ -125,22 +195,17 @@ std::optional<std::int64_t> displacement(Expr expr, Expr number, std::int64_t st
     auto raw = number.number_value();
     if (!raw) return {};
     auto n = std::bit_cast<std::int64_t>(*raw);
-    // Hex-Rays can print a negative subscript as an unsigned 32-bit
-    // literal. Only reinterpret it if the actual memory operand confirms
-    // that exact signed byte displacement. Never change a scalar literal.
-    if (expr.type() == Op::ExprIndex && *raw > INT32_MAX && *raw <= UINT32_MAX
-        && number.type_byte_width().value_or(0) == 4 && expr.address() != ida::BadAddress) {
+    if (expr.type() != Op::ExprSub && *raw > INT32_MAX && *raw <= UINT32_MAX) {
         const auto signed_index = n - (INT64_C(1) << 32);
         if (signed_index < INT64_MIN / stride) return {};
         const auto candidate = signed_index * stride;
-        if (auto insn = ida::instruction::decode(expr.address())) {
-            for (const auto &operand : insn->operands()) {
-                // For o_displ the SDK uses op_t::addr, exposed as target_address().
-                if (operand.type() == ida::instruction::OperandType::MemoryDisplacement
-                    && operand.target_address() == static_cast<ida::Address>(candidate))
-                    return candidate;
-            }
-        }
+        // A later move or spill can own the expression EA. The literal
+        // retains the address of the original arithmetic instruction.
+        const auto site = number.address() == ida::BadAddress ? expr.address() : number.address();
+        if (confirms_displacement(site, candidate, stride)) return candidate;
+        // Avoid asserting a multi-gigabyte offset for an ambiguous narrow
+        // operand. Preserve the ctree operation and its exact literal.
+        if (number.type_byte_width().value_or(0) == 4) return {};
     }
     if (expr.type() == Op::ExprSub) {
         if (n == INT64_MIN) return {};
@@ -287,6 +352,11 @@ private:
     const Variables &variables_;
     size_t remaining_ = 128;
 };
+
+// A one-argument lvalue helper such as LODWORD selects part of its input.
+const Origin &assignment_base(const Origin &dst) {
+    return dst.kind == BaseKind::Derived && dst.inputs.size() == 1 ? dst.inputs.front() : dst;
+}
 
 } // namespace
 
@@ -456,15 +526,17 @@ private:
 
     void process_assignment(Expr expr) {
         auto lhs = expr.left();
-        if (!lhs || lhs->type() != Op::ExprVariable) return;
+        if (!lhs || (lhs->type() != Op::ExprVariable && lhs->type() != Op::ExprCall)) return;
         auto dst = ExpressionOrigins(variables_).read(*lhs);
-        if (dst.kind == BaseKind::Unknown) return;
+        const auto &base = assignment_base(dst);
+        if ((base.kind != BaseKind::Local && base.kind != BaseKind::Param)
+            || !base.steps.empty()) return;
         auto src = ExpressionOrigins(variables_).read(expr);
         // A post-increment expression yields the old value, but its assignment
         // changes the local to the new value.
         if (expr.type() == Op::ExprPostInc) src.name = "preinc";
         if (expr.type() == Op::ExprPostDec) src.name = "predec";
-        summary_.aliases.push_back({dst.kind, dst.name, std::move(src)});
+        summary_.aliases.push_back({std::move(dst), std::move(src)});
     }
 
     // A direct call to an external symbol is not a data read. For a call
@@ -573,11 +645,11 @@ AliasChain CtreeAnalyzer::resolve_alias_chain(
     // Build a map from variable name to its definition
     std::map<std::string, const Alias*> alias_map;
     for (const auto &alias : aliases) {
-        // Only track local/param LHS assignments
-        if (alias.lhs_kind == BaseKind::Local || alias.lhs_kind == BaseKind::Param) {
-            auto [it, unique] = alias_map.emplace(alias.lhs_name, &alias);
-            if (!unique) it->second = nullptr;
-        }
+        const auto &base = assignment_base(alias.lhs);
+        if (base.kind != BaseKind::Local && base.kind != BaseKind::Param) continue;
+        auto [it, unique] = alias_map.emplace(base.name, &alias);
+        // A partial write invalidates any whole-variable alias.
+        if (!unique || alias.lhs.kind == BaseKind::Derived || !base.steps.empty()) it->second = nullptr;
     }
 
     std::set<std::string> visited;

@@ -155,8 +155,7 @@ struct ArgUse {
 };
 
 struct Alias {
-    BaseKind lhs_kind = BaseKind::Local;
-    std::string lhs_name;
+    Origin lhs;  // A local, parameter, or an lvalue helper such as LODWORD(v).
     Origin rhs;
 };
 

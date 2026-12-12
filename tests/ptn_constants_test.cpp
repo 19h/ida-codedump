@@ -24,8 +24,8 @@ int main() {
 
     for (const char *literal : {"0xFFFFFFA9", "0xFFFFFFC9", "0xFFFFFFD0", "0x0", "(float)"}) {
         Alias alias{};
-        alias.lhs_kind = BaseKind::Local;
-        alias.lhs_name = "v25";
+        alias.lhs.kind = BaseKind::Local;
+        alias.lhs.name = "v25";
         alias.rhs.kind = BaseKind::Constant;
         alias.rhs.name = literal;
         alias.rhs.confidence = "med";

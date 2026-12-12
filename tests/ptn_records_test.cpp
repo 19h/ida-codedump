@@ -50,8 +50,8 @@ int main() {
     first.arg_uses.push_back(outside);
 
     Alias alias{};
-    alias.lhs_kind = BaseKind::Local;
-    alias.lhs_name = "v1";
+    alias.lhs.kind = BaseKind::Local;
+    alias.lhs.name = "v1";
     alias.rhs.kind = BaseKind::Param;
     alias.rhs.name = "arg";
     alias.rhs.steps = {{OriginStep::Offset, -8}, {OriginStep::Dereference}};
@@ -59,8 +59,8 @@ int main() {
     first.aliases.push_back(alias);
     functions.at(2).aliases.push_back(alias);
     Alias indirect{};
-    indirect.lhs_kind = BaseKind::Local;
-    indirect.lhs_name = "v2";
+    indirect.lhs.kind = BaseKind::Local;
+    indirect.lhs.name = "v2";
     indirect.rhs.kind = BaseKind::Return;
     first.aliases.push_back(indirect);
     first.global_accesses.push_back({0x100000001ULL, "", true, 0x15});
@@ -68,12 +68,14 @@ int main() {
 
     Origin shift{BaseKind::Derived, "shl", "low",
                  {{BaseKind::Constant, "0x1"}, {BaseKind::Param, "arg"}}};
-    first.aliases.push_back({BaseKind::Local, "bits", shift});
+    first.aliases.push_back({{BaseKind::Local, "bits"}, shift});
     Origin nested{BaseKind::Param, "arg", "high"};
     nested.steps = {{OriginStep::Dereference}, {OriginStep::Cast, 0, "char *"},
                     {OriginStep::Offset, INT64_MIN}, {OriginStep::Dereference}};
-    first.aliases.push_back({BaseKind::Local, "nested", nested});
-    first.aliases.push_back({BaseKind::Local, "fn", {BaseKind::Function, "fun2", "high"}});
+    first.aliases.push_back({{BaseKind::Local, "nested"}, nested});
+    first.aliases.push_back({{BaseKind::Local, "fn"}, {BaseKind::Function, "fun2", "high"}});
+    Origin low{BaseKind::Derived, "LODWORD", "low", {{BaseKind::Local, "parts"}}};
+    first.aliases.push_back({low, {BaseKind::Constant, "0x0", "high"}});
     PTNEmitter emitter(functions);
     auto code = emitter.per_function_annotations(2);
     auto standalone = emitter.emit_ptn({}, 2);
@@ -82,6 +84,8 @@ int main() {
         check(text->contains("A:L(v1):=P(arg)@[-0x8:?]* {conf=low}"), "signed load and alias confidence");
         check(text->contains("A:L(bits):=D(shl,C(0x1),P(arg)) {conf=low}"), "computed shift");
         check(text->contains("A:L(nested):=P(arg)*:(char *)@[-0x8000000000000000:?]*"), "step order");
+        check(text->contains("A:D(LODWORD,L(parts)):=C(0x0)") && !text->contains("A:L(parts):="),
+              "partial assignment keeps its destination");
         check(text->contains("A:L(fn):=F(fun2)"), "function reference");
         check(text->contains("A:L(v2):=R(?)"), "indirect return must not name the caller");
         check(text->contains("E:P(arg).field&:(void *) {conf=low,cs=0x11} -> A(fun2,0)"), "outbound origin");
@@ -117,6 +121,7 @@ int main() {
           "a reassigned parameter must not forward its caller's value");
     first.func_name = "quote\"\\\n";
     auto json = emitter.emit_ptn_json({}, 0);
+    check(json.contains("\"origin\": \"D(LODWORD,L(parts))\""), "JSON partial destination");
     check(json.contains("quote\\\"\\\\\\u000A"), "JSON string escaping");
     check(json.contains("\"kind\": \"R\""), "JSON return origin");
     check(!json.contains("\"param\": 1"), "JSON excludes variadic slots");
