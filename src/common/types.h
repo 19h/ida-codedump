@@ -129,8 +129,8 @@ inline char base_kind_char(BaseKind bk) {
 
 // Argument usage at a callsite
 struct ArgUse {
-    ida::Address call_ea;           // Address of the call instruction
-    ida::Address callee_ea;         // Address of the called function
+    ida::Address call_ea = ida::BadAddress;           // Address of the call instruction
+    ida::Address callee_ea = ida::BadAddress;         // Address of the called function
     int arg_idx;            // Argument index (0-based)
     BaseKind origin_kind;   // What kind of value is passed
     std::string origin_id;  // Variable name or global address
@@ -154,6 +154,7 @@ struct Alias {
     std::string rhs_name;   // Human-readable name
     int offset = 0;         // Offset
     int length = 0;         // Size
+    std::string cast_txt;   // Cast applied to the RHS
     std::string mode;       // Access mode: "&", "*", ""
     std::string member_name;// Struct field name if applicable
     std::string confidence = "med"; // Confidence: "low", "med", "high"
@@ -164,7 +165,7 @@ struct GlobalAccess {
     ida::Address global_ea;         // Address of the global
     std::string global_name;// Name of the global
     bool is_write;          // True if write, false if read
-    ida::Address access_ea;         // Address where access occurs
+    ida::Address access_ea = ida::BadAddress;         // Address where access occurs
 };
 
 // Alias chain resolution result

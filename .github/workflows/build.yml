@@ -118,6 +118,9 @@ jobs:
         shell: bash
         run: cmake --build build --config ${{ env.BUILD_TYPE }} -j2
 
+      - name: Run host tests
+        run: ctest --test-dir build -C Release --output-on-failure
+
       - name: Show ccache stats
         if: always()
         shell: bash

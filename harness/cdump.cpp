@@ -774,7 +774,7 @@ int main(int argc, char** argv) {
     std::map<ida::Address, std::string> annotations;
     if (!opts.omit_ptn && (cli.format == "code" || cli.format == "asm")) {
         if (!cli.quiet) progress("[cdump] building PTN annotations\n");
-        annotations = ptn_emitter.per_function_annotations(std::max(1, cli.callee_depth));
+        annotations = ptn_emitter.per_function_annotations(dumping_all ? 0 : cli.callee_depth);
     }
 
     std::string type_decls;

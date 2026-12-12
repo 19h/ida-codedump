@@ -15,7 +15,9 @@ namespace decomp = ida::decompiler;
 std::string function_name_or_unknown(ida::Address ea) {
     ida::Result<std::string> name = ida::function::name_at(ea);
     if (name && !name->empty()) return *name;
-    return "?";
+    auto symbol = ida::name::get(ea);
+    if (symbol && !symbol->empty()) return *symbol;
+    return ea == ida::BadAddress ? "?" : std::format("0x{:X}", ea);
 }
 
 } // namespace
@@ -152,6 +154,7 @@ private:
                     alias.rhs_name = rhs_origin.name;
                     alias.offset = rhs_origin.offset;
                     alias.length = rhs_origin.length;
+                    alias.cast_txt = rhs_origin.cast_txt;
                     alias.mode = rhs_origin.mode;
                     alias.member_name = rhs_origin.member_name;
                     alias.confidence = rhs_origin.confidence;
@@ -270,7 +273,7 @@ CtreeAnalyzer::ExprOrigin CtreeAnalyzer::normalize_expr(
             ida::Address ea = object_address ? static_cast<ida::Address>(*object_address) : ida::BadAddress;
             ida::Result<std::string> name = ida::name::get(ea);
             result.id = std::format("0x{:X}", ea);
-            result.name = name ? *name : "";
+            result.name = name && !name->empty() ? *name : result.id;
             result.confidence = "high";
             break;
         }

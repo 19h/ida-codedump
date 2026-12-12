@@ -315,3 +315,7 @@ add_test(NAME codedump.hexrays_abi COMMAND codedump_hexrays_abi_test)
 add_executable(codedump_ptn_constants_test tests/ptn_constants_test.cpp src/analysis/ptn_emitter.cpp)
 target_include_directories(codedump_ptn_constants_test PRIVATE src "${idax_SOURCE_DIR}/include")
 add_test(NAME codedump.ptn_constants COMMAND codedump_ptn_constants_test)
+
+add_executable(codedump_ptn_records_test tests/ptn_records_test.cpp src/analysis/ptn_emitter.cpp)
+target_include_directories(codedump_ptn_records_test PRIVATE src "${idax_SOURCE_DIR}/include")
+add_test(NAME codedump.ptn_records COMMAND codedump_ptn_records_test)

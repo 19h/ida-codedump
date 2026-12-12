@@ -57,7 +57,7 @@ std::string CodeWriter::build_header(
         ss << "// A: alias/assignment => A: dst := src\n";
         ss << "// I: inbound (caller->param) => I: origin -> P(name)\n";
         ss << "// E: outbound (arg->callee)  => E: origin -> A(callee, arg_idx)\n";
-        ss << "// R: return flow => R: callee() -> L(var)\n";
+        ss << "// Return assignment => A:L(var):=R(callee)\n";
         ss << "// G: global access => G: F(func) -> G(addr) (write) or G(addr) -> F(func) (read)\n";
         ss << "// --------\n\n";
     }

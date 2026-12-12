@@ -57,7 +57,7 @@ A `.c` dump of a single function with default settings reads like this (abridged
 // A: alias/assignment => A: dst := src
 // I: inbound (caller->param) => I: origin -> P(name)
 // E: outbound (arg->callee)  => E: origin -> A(callee, arg_idx)
-// R: return flow => R: callee() -> L(var)
+// Return assignment => A:L(var):=R(callee)
 // G: global access => G: F(func) -> G(addr) (write) or G(addr) -> F(func) (read)
 // --------
 
@@ -87,8 +87,8 @@ struct Request {
 // Incoming xrefs for parse_request (0x401000): handle_conn (0x401200) [direct_call]
 // Outgoing xrefs for parse_request (0x401000): validate (0x401100) [direct_call], memcpy (0x4010F0) [direct_call]
 // @PTN D:F3=0x401000,parse_request
-// @PTN I:P(buf){conf=high,cs=0x401210,caller=F5} -> P(buf)
-// @PTN E:L(len)@[0x0:?] -> A(memcpy,2) {conf=med,cs=0x401055}
+// @PTN I:P(buf) {caller=F5,conf=high,cs=0x401210} -> P(buf)
+// @PTN E:P(len) {conf=high,cs=0x401055} -> A(memcpy,2)
 // --- Function: parse_request (0x401000) ---
 // incoming: rdi, rsi
 // outgoing: rax, rcx, rdx
@@ -328,7 +328,7 @@ This is the headline use case: one `.c` file with the function, its neighbourhoo
 1. Right-click → **Dump code/ → Dump assembly (.asm)…**.
 2. Same dialog and same neighbourhood as the code dump.
 
-> **Good to know** PTN hints are attached to the exact instruction that sets up each argument, and the referenced type declarations are included as comments, so the single `.asm` file stands on its own:
+> **Good to know** PTN argument hints are attached to the call site reported by the decompiler, and the referenced type declarations are included as comments, so the single `.asm` file stands on its own:
 > ```asm
 > 401055: call  memcpy
 >                         ; @PTN E:L(len) -> A(memcpy,2)
@@ -460,7 +460,7 @@ PTN ("Provenance Tracking Notation") is the compact dataflow notation codedump e
 | `P(name)` | parameter |
 | `G(name\|addr)` | global |
 | `C(val)` | integer origin in hexadecimal, e.g. `C(0x2A)`. `C(0x0)` denotes zero. `C(?)` denotes a constant without a known integer value. |
-| `R(func)` | a function's return value |
+| `R(func)` | a function's return value. `R(?)` means the target is unresolved. |
 | `A(callee,i)` | argument slot *i* of a call to *callee* |
 | `F(func)` | a function as a whole |
 | `@[off:len]` / `.field` | a slice or struct member of the node |
@@ -473,17 +473,19 @@ PTN ("Provenance Tracking Notation") is the compact dataflow notation codedump e
 | `A: dst := src` | an assignment/alias inside a function |
 | `I: origin -> P(name)` | inbound: a caller fed `origin` into this parameter |
 | `E: origin -> A(callee,i)` | outbound: this function passed `origin` as argument *i* of `callee` |
-| `R: callee() -> L(var)` | a return value flowed into a local |
+| `A:L(var):=R(callee)` | a return value flowed into a local |
 | `G: F(func) -> G(addr)` / `G: G(addr) -> F(func)` | a global write / read |
+
+Each per-function `D:` line scopes the following records. Two functions can assign the same value to identically named locals. Standalone PTN preserves both assignments. A `G:` line describes one read or write, even if the other direction never occurs in the dump. A call to a function outside the selection uses its name or full address. Only known formal parameters receive `I:` records. Extra variadic arguments still have `E:` records.
 
 #### Reading a PTN trace
 
-Three lines from a real dump:
+Example records
 
 ```
 A:L(v3):=P(buf)@[0x8:?] {conf=med}
-E:L(v3) -> A(memcpy,2) {conf=med,cs=0x401055}
-I:L(len){conf=high,cs=0x401210,caller=F5} -> P(len)
+E:L(v3) {conf=high,cs=0x401055} -> A(memcpy,2)
+I:L(len) {caller=F5,conf=high,cs=0x401210} -> P(len)
 ```
 
 Read top to bottom:
@@ -492,7 +494,7 @@ Read top to bottom:
 - **`E:`** - `v3` is then passed as argument index `2` (the third argument) to `memcpy`, at call site `0x401055`. Chained with the line above, *the third argument to `memcpy` ultimately comes from `buf + 8`*.
 - **`I:`** - a caller (function `F5`) supplied its own local `len` as this function's `len` parameter, at call site `0x401210`, with high confidence.
 
-The function id `F5` resolves through the `D:` dictionary lines at the top of the dump; `cs=` is the exact call instruction; `conf=` tells you how much to trust the inference.
+Resolve `F5` through the `D:` dictionary. The `cs` field gives the decompiler call site when available. The `conf` field describes confidence in the origin.
 
 ### Register summary
 

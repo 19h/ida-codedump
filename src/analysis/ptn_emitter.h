@@ -5,11 +5,11 @@
 #include <vector>
 #include <string>
 #include <set>
-#include <optional>
+#include <functional>
 
 namespace codedump {
 
-// PTN (Provenance Tracking Notation) generator - matches Python version format
+// PTN (Provenance Tracking Notation) generator
 class PTNEmitter {
 public:
     explicit PTNEmitter(const std::map<ida::Address, FunctionSummary> &summaries);
@@ -35,75 +35,27 @@ public:
     );
 
 private:
-    // Function ID management
-    void assign_fids();
+    using Selection = std::set<ida::Address>;
+    using Slot = std::pair<ida::Address, int>;
+    struct Incoming {
+        ida::Address caller;
+        const ArgUse *use;
+    };
+    using IncomingMap = std::map<Slot, std::vector<Incoming>>;
+    using ForwardMap = std::map<Slot, std::vector<const ArgUse *>>;
+    using Emit = std::function<void(ida::Address, ida::Address, const std::string &)>;
+
     std::string fid(ida::Address ea) const;
+    Selection select(const Selection &start, const Selection *restrict_eas) const;
+    IncomingMap incoming(const Selection &targets) const;
+    ForwardMap forwarding(const Selection &targets) const;
+    std::string callee(const ArgUse &use, bool prefer_id = false) const;
+    void emit_chains(const ArgUse &initial, int depth, const ForwardMap &forward,
+                     const std::string &origin, const Emit &emit, ida::Address caller) const;
+    void records(const Selection &targets, int depth, bool hints, const Emit &emit) const;
 
-    // Node formatting (matches Python _fmt_node_* methods)
-    static std::string fmt_slice(std::optional<int> off, std::optional<int> length, const std::string &member);
-    static std::string fmt_meta(const std::map<std::string, std::string> &meta);
-
-    std::string fmt_node_L(const std::string &fid, int lidx, std::optional<int> off, std::optional<int> length,
-                           const std::string &mode, const std::string &cast, const std::string &name,
-                           const std::string &member, const std::map<std::string, std::string> &meta);
-    std::string fmt_node_P(const std::string &fid, int pidx, std::optional<int> off, std::optional<int> length,
-                           const std::string &mode, const std::string &cast, const std::string &name,
-                           const std::string &member, const std::map<std::string, std::string> &meta);
-    std::string fmt_node_A(const std::string &fid_or_name, int arg_index, const std::map<std::string, std::string> &meta);
-    std::string fmt_node_G(ida::Address ea, std::optional<int> off, std::optional<int> length, const std::string &name,
-                           const std::string &member, const std::map<std::string, std::string> &meta);
-    std::string fmt_node_C(const std::string &literal, const std::map<std::string, std::string> &meta);
-    std::string fmt_node_R(const std::string &fid, const std::string &name, const std::map<std::string, std::string> &meta);
-    std::string fmt_node_F(const std::string &fid, const std::string &name, const std::map<std::string, std::string> &meta);
-
-    // Origin formatting
-    std::string fmt_origin(BaseKind kind, ida::Address fea, int idx, const std::string &name,
-                          std::optional<int> off, std::optional<int> length, const std::string &mode,
-                          const std::string &cast, const std::string &member,
-                          const std::map<std::string, std::string> &meta);
-
-    // Dictionary header
-    std::string dict_header(const std::set<ida::Address> &restrict_eas);
-
-    // Build dataflow maps
-    struct IncomingEntry {
-        ida::Address caller_ea;
-        BaseKind origin_kind;
-        int origin_id;
-        std::string origin_name;
-        std::optional<int> off;
-        std::optional<int> length;
-        std::string mode;
-        std::string cast;
-        std::string conf;
-        ida::Address cs_ea;
-        std::string member;
-    };
-
-    struct ParamForwardEntry {
-        ida::Address callee_ea;
-        int arg_idx;
-        std::map<std::string, std::string> meta;
-    };
-
-    std::map<std::pair<ida::Address, int>, std::vector<IncomingEntry>> build_incoming_map();
-    std::map<std::pair<ida::Address, int>, std::vector<ParamForwardEntry>> build_param_forward();
-
-    // BFS chain traversal for inter-procedural tracking
-    void emit_chains_bfs(
-        const std::string &origin,
-        ida::Address initial_callee,
-        int initial_arg,
-        int max_depth,
-        const std::map<std::pair<ida::Address, int>, std::vector<ParamForwardEntry>> &param_forward,
-        std::vector<std::string> &output_lines
-    );
-
-    // Data
     const std::map<ida::Address, FunctionSummary> &summaries_;
     std::map<ida::Address, std::string> fid_by_ea_;
-    std::map<std::string, ida::Address> ea_by_fid_;
-    std::map<ida::Address, std::string> name_by_ea_;
 };
 
 } // namespace codedump
