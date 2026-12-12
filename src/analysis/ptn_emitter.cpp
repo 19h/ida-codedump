@@ -131,7 +131,7 @@ std::string PTNEmitter::callee(const ArgUse &use, bool prefer_id) const {
 }
 
 void PTNEmitter::emit_chains(const ArgUse &initial, int depth, const ForwardMap &forward,
-                             const std::string &src, const Emit &emit, ida::Address caller) const {
+                             const Selection &targets, const std::string &src, const Emit &emit, ida::Address caller) const {
     struct Path {
         Slot slot;
         int hops;
@@ -149,9 +149,11 @@ void PTNEmitter::emit_chains(const ArgUse &initial, int depth, const ForwardMap 
         auto it = forward.find(path.slot);
         if (it == forward.end()) continue;
         for (const auto *next : it->second) {
-            auto text = path.text + " -> " + argument(callee(*next, true), next->arg_idx);
+            const bool in_scope = targets.contains(next->callee_ea);
+            auto text = path.text + " -> " + argument(callee(*next, in_scope), next->arg_idx);
             emit(caller, initial.call_ea, text);
-            queue.push_back({{next->callee_ea, next->arg_idx}, path.hops + 1, std::move(text)});
+            if (in_scope)
+                queue.push_back({{next->callee_ea, next->arg_idx}, path.hops + 1, std::move(text)});
         }
     }
 }
@@ -185,7 +187,7 @@ void PTNEmitter::records(const Selection &targets, int depth, bool hints, const 
             auto src = origin(use.origin) + metadata(use, hints);
             emit(ea, use.call_ea, "E:" + src + " -> " + argument(callee(use), use.arg_idx));
             if (use.origin.kind == BaseKind::Local || use.origin.kind == BaseKind::Param)
-                emit_chains(use, depth, forward, src, emit, ea);
+                emit_chains(use, depth, forward, targets, src, emit, ea);
         }
         for (const auto &ga : fn.global_accesses) {
             if (ga.global_ea == ida::BadAddress || (hints && ga.access_ea == ida::BadAddress)) continue;
@@ -197,9 +199,10 @@ void PTNEmitter::records(const Selection &targets, int depth, bool hints, const 
     }
 }
 
-std::map<ida::Address, std::string> PTNEmitter::per_function_annotations(int callee_depth) {
+std::map<ida::Address, std::string> PTNEmitter::per_function_annotations(
+    int callee_depth, const Selection *restrict_eas) {
     std::map<ida::Address, std::string> result;
-    records(select({}, nullptr), callee_depth, false, [&](auto ea, auto, const auto &line) {
+    records(select({}, restrict_eas), callee_depth, false, [&](auto ea, auto, const auto &line) {
         result[ea] += "// @PTN " + line + "\n";
     });
     return result;

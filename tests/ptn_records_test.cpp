@@ -100,6 +100,18 @@ int main() {
     check(!hints.at(1).contains(ida::BadAddress), "no hint for missing call address");
     check(standalone.find("A:L(v1)") != standalone.rfind("A:L(v1)"), "independent local scopes");
     check(!emitter.emit_ptn({2}, 2).contains("caller=F1"), "no excluded caller in partial dump");
+    const std::set<ida::Address> limited{1, 2};
+    const auto partial = emitter.emit_ptn({}, 3, &limited);
+    check(!partial.contains("A(F3,"), "a chain cannot refer to an omitted function ID");
+    check(partial.contains("A(F2,0) -> A(fun3,0)"), "external end of chain uses its name");
+    const std::set<ida::Address> last{2, 3};
+    auto limited_code = emitter.per_function_annotations(3, &last);
+    check(limited_code.size() == 2 && !limited_code.at(2).contains("caller=F1"),
+          "inline selection excludes omitted callers");
+    check(limited_code.at(3).contains("caller=F2"), "retained caller IDs remain stable");
+    check(limited_code.at(2).contains("A(F3,0) -> A(fun4,0)"), "external end of inline chain");
+    const std::set<ida::Address> empty;
+    check(emitter.per_function_annotations(2, &empty).empty(), "an empty restriction selects no scopes");
     functions.at(2).modified_params.insert("arg");
     check(!emitter.per_function_annotations(2).at(1).contains("A(F2,0) -> A(F3,0)"),
           "a reassigned parameter must not forward its caller's value");

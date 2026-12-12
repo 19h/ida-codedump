@@ -126,13 +126,27 @@ def verify_flows(code):
     require(len(stores[0] & updates[0]) == 1, "sample must be the one shared destination")
 
 
-def dump(exe, binary, fmt):
+def verify_pruned(exe, binary, code):
+    # Choose a non-recursive destination with a real caller, even without symbols.
+    block = next((b for b in code.split("// @PTN D:")[1:] if "I:C(0xFEDCBA9876543210)" in b), None)
+    require(block, "no incoming fixture literal")
+    address = block.split("=", 1)[1].split(",", 1)[0]
+    limited = dump(exe, binary, "code", "-f", address, "--caller-depth", "1",
+                   "--callee-depth", "0", "--max-chars", "1")
+    require("// Omitted by size limit:" in limited, "no caller was pruned")
+    require("// Included Functions (1):" in limited, "size limit left an inaccurate header")
+    scopes = re.findall(r"^// @PTN D:F\d+=(0x[0-9A-F]+),", limited, re.M)
+    require(scopes == [address], f"expected only {address}, got {scopes}")
+    require("caller=" not in limited, "dangling inbound record from a removed caller")
+
+
+def dump(exe, binary, fmt, *options):
     with tempfile.TemporaryDirectory() as tmp:
         # idalib can create or remove database sidecars next to its input.
         copy = Path(tmp) / binary.name
         shutil.copyfile(binary, copy)
         dest = Path(tmp) / "dump.txt"
-        subprocess.run([exe, "--ptn", "--format", fmt, "-o", dest, copy], check=True)
+        subprocess.run([exe, "--ptn", "--format", fmt, *options, "-o", dest, copy], check=True)
         return dest.read_text(encoding="utf-8", errors="replace")
 
 
@@ -150,6 +164,7 @@ def main():
             functions, records, inbound = verify(code, standalone, asm)
             if args.flows:
                 verify_flows(code)
+                verify_pruned(args.cdump, binary, code)
             print(f"{binary}\t{functions}\t{records}\t{inbound}", flush=True)
         except (AssertionError, OSError, subprocess.CalledProcessError) as error:
             print(f"FAIL {binary}: {error}", file=sys.stderr)

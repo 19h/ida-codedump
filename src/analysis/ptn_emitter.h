@@ -15,7 +15,8 @@ public:
     explicit PTNEmitter(const std::map<ida::Address, FunctionSummary> &summaries);
 
     // Generate per-function PTN annotations for embedding in code output
-    std::map<ida::Address, std::string> per_function_annotations(int callee_depth);
+    std::map<ida::Address, std::string> per_function_annotations(
+        int callee_depth, const std::set<ida::Address> *restrict_eas = nullptr);
 
     // Generate per-instruction hints for assembly output
     std::map<ida::Address, std::map<ida::Address, std::vector<std::string>>> per_instruction_hints(int callee_depth);
@@ -51,7 +52,7 @@ private:
     ForwardMap forwarding(const Selection &targets) const;
     std::string callee(const ArgUse &use, bool prefer_id = false) const;
     void emit_chains(const ArgUse &initial, int depth, const ForwardMap &forward,
-                     const std::string &origin, const Emit &emit, ida::Address caller) const;
+                     const Selection &targets, const std::string &origin, const Emit &emit, ida::Address caller) const;
     void records(const Selection &targets, int depth, bool hints, const Emit &emit) const;
 
     const std::map<ida::Address, FunctionSummary> &summaries_;

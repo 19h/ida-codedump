@@ -1,6 +1,7 @@
 #include "code_writer.h"
 
 #include "analysis/function_ranker.h"
+#include "analysis/ptn_emitter.h"
 
 #include <ida/database.hpp>
 #include <ida/function.hpp>
@@ -84,7 +85,9 @@ std::string CodeWriter::build_header(
     ss << "// Function Sort: " << function_order_name(function_order) << "\n";
 
     // List included functions
-    ss << "// Included Functions (" << summaries.size() << "):\n";
+    if (ordered_functions.size() < summaries.size())
+        ss << "// Omitted by size limit: " << summaries.size() - ordered_functions.size() << "\n";
+    ss << "// Included Functions (" << ordered_functions.size() << "):\n";
     for (ida::Address ea : ordered_functions) {
         auto it = summaries.find(ea);
         if (it == summaries.end()) continue;
@@ -278,72 +281,47 @@ std::string CodeWriter::render(
     std::vector<ida::Address> sorted_funcs =
         order_functions(function_set, edges, start_functions, function_order);
 
-    // Build content
-    std::string header = build_header(start_functions, caller_depth, callee_depth,
-                                      summaries, omit_ptn, sorted_funcs,
-                                      function_order, removed_functions);
-    header += type_decls;
-    if (!referenced_data.empty()) header += referenced_data;
-
-    std::vector<std::pair<ida::Address, std::string>> blocks;
-    for (ida::Address ea : sorted_funcs) {
-        const auto &summary = summaries.at(ea);
-        std::string annots;
-        auto it = annotations.find(ea);
-        if (it != annotations.end()) {
-            annots = it->second;
-        }
-        std::string data_record;
+    auto make_header = [&] {
+        auto header = build_header(start_functions, caller_depth, callee_depth,
+                                   summaries, omit_ptn, sorted_funcs, function_order, removed_functions);
+        header += type_decls;
+        header += referenced_data;
+        return header;
+    };
+    const std::string empty;
+    auto make_block = [&](ida::Address ea, const auto &records) {
+        auto it = records.find(ea);
         auto dr = data_records.find(ea);
-        if (dr != data_records.end()) {
-            data_record = dr->second;
-        }
-        std::string block = build_function_block(ea, summary, annots, data_record,
-                                                 edges, summaries, omit_ptn);
-        blocks.emplace_back(ea, block);
-    }
+        return build_function_block(ea, summaries.at(ea), it == records.end() ? empty : it->second,
+                                    dr == data_records.end() ? empty : dr->second, edges, summaries, omit_ptn);
+    };
 
-    // Prune if max_chars is set
-    if (max_chars > 0) {
-        size_t total = header.size();
-        for (const auto &[_, block] : blocks) {
-            total += block.size();
-        }
-
-        if (total > (size_t)max_chars) {
-            // Sort by size, keep largest, but always keep start functions
-            std::vector<std::pair<ida::Address, size_t>> removable;
-            for (const auto &[ea, block] : blocks) {
-                if (start_functions.find(ea) == start_functions.end()) {
-                    removable.emplace_back(ea, block.size());
-                }
-            }
-            std::sort(removable.begin(), removable.end(),
-                [](const auto &a, const auto &b) { return a.second < b.second; });
-
-            std::set<ida::Address> removed;
-            while (total > (size_t)max_chars && !removable.empty()) {
-                auto [ea, size] = removable.front();
-                removable.erase(removable.begin());
-                removed.insert(ea);
-                total -= size;
-            }
-
-            // Filter blocks
-            std::vector<std::pair<ida::Address, std::string>> filtered;
-            for (const auto &[ea, block] : blocks) {
-                if (removed.find(ea) == removed.end()) {
-                    filtered.emplace_back(ea, block);
-                }
-            }
-            blocks = std::move(filtered);
-        }
-    }
-
-    std::string out = std::move(header);
-    for (const auto &[_, block] : blocks) {
+    std::string out = make_header();
+    std::vector<std::pair<size_t, ida::Address>> removable;
+    for (auto ea : sorted_funcs) {
+        auto block = make_block(ea, annotations);
+        if (max_chars > 0 && !start_functions.contains(ea))
+            removable.emplace_back(block.size(), ea);
         out += block;
     }
+    if (max_chars <= 0 || out.size() <= static_cast<size_t>(max_chars) || removable.empty())
+        return out;
+
+    // Drop the smallest non-seeds, then rebuild the header and PTN with the
+    // retained scopes. Slicing the rendered string leaves dangling caller IDs.
+    std::sort(removable.begin(), removable.end());
+    size_t total = out.size();
+    for (const auto &[size, ea] : removable) {
+        if (total <= static_cast<size_t>(max_chars)) break;
+        function_set.erase(ea);
+        total -= size;
+    }
+    std::erase_if(sorted_funcs, [&](auto ea) { return !function_set.contains(ea); });
+    out = make_header();
+    std::map<ida::Address, std::string> scoped;
+    if (!omit_ptn && !annotations.empty() && !function_set.empty())
+        scoped = PTNEmitter(summaries).per_function_annotations(callee_depth, &function_set);
+    for (auto ea : sorted_funcs) out += make_block(ea, scoped);
     return out;
 }
 
